@@ -27,9 +27,9 @@ segment/
 │       └── peft_utils.py
 ├── data/                  # 数据集与预处理适配
 ├── training/
-│   ├── config.py          # CLI 参数、模型与数据集构建
+│   ├── config.py          # 三组 dataclass / HfArgumentParser、模型与数据集构建
 │   ├── trainer.py         # SceneChangeTrainer(Trainer)、流式分割指标
-│   └── runner.py          # TrainingArguments 配置、训练/验证/保存编排
+│   └── runner.py          # 接收分类参数，训练/验证/保存编排
 ├── tools/                 # checkpoint 转换与随机输入 smoke 检查
 └── tests/                 # 离线协议、模型及 Trainer 测试
 ```
@@ -166,8 +166,9 @@ DINOv3 返回的特征去除 CLS 和全部 register tokens。`query/key/value` �
 `token` 表示所选编码层的输出，不额外应用骨干最终的 LayerNorm。
 `backbone_interpolation="reference"` 仅适用于 DINOv2。
 
-本轮适配模型加载与计算接口，不改变训练数据预处理策略。使用真实 DINOv3 数据训练时，
-还须按其预处理配置启用对应的归一化；当前训练 Demo 不会自动继承骨干的预处理配置。
+训练 Demo 对 DINOv3 自动读取本地预处理配置中的 rescale、mean/std 和 normalization。
+不继承分类预处理的 224px resize，而是保留双图/标签同步裁剪；恢复 checkpoint 时使用已保存的 processor。
+DINOv2 继续保留参考项目原有的预处理策略。
 
 仓库根目录的 [test_backbone_loading.py](../test_backbone_loading.py) 默认对本地 DINOv2-small、
 DINOv2-base 和 DINOv3-ViT-B/16 分别检查预训练/随机初始化、四种特征、矩形网格与有限损失：
@@ -210,13 +211,15 @@ mask = masks[0]  # H,W int64：0 未变化，1 变化
 
 ## 3. 图像与标签预处理
 
-默认与参考数据管线一致：uint8 RGB 转 `[0,1]`、中心裁剪到 patch-size 倍数、不做 ImageNet normalize。
+通过 `SceneChangeProcessor.from_backbone_pretrained(..., input_size=504)` 加载 backbone 的
+RGB 插值、抗锯齿、像素缩放和归一化配置。几何处理统一以长边为目标，长边向下对齐到 patch，
+短边按原宽高比计算后取最近的 patch 倍数。
 
 - 输入支持 PIL RGB、numpy HWC/CHW、torch CHW/HWC，以及批量列表/4D 张量。
 - 浮点 `[0,1]` 图像不会再次除以 255；如需完全禁用缩放，传 `do_rescale=False`。
 - 歧义布局须传 `input_data_format="channels_first"` 或 `"channels_last"`；OpenCV 的 BGR 须先转 RGB。
-- `size=None` 各对图根据自身尺寸裁剪；批量尺寸不同不能直接 stack，应设固定 `size` 或分别处理。
-- 固定 `size` 时，小图中心补零；标签补 `ignore_index`，不把补出的边框当作背景训练。
+- `input_size` 指定目标长边。`size=None` 时保留原图大小并按 patch 对齐。预训练配置中的中心裁剪由这套长边规则取代。
+- 不同宽高比可能输出不同张量尺寸，需按输出尺寸组批。Dataset 已决定尺寸时可传 `output_size=(H, W)`。
 - 两图及标签的原始尺寸必须一致。标签只做同步几何操作，**不进行 1/255 缩放**。
 - 标签必须是整数类别 ID，默认 0/1，**255 表示忽略**。
 
@@ -235,7 +238,7 @@ outputs.loss.backward()
 当标签与输出尺寸不一致时，先将 logits 双线性插值到标签尺寸再算损失，不对离散标签做双线性插值。
 
 `post_process_semantic_segmentation(outputs, target_sizes=[(height,width), ...])`
-可将 logits 插值后 argmax，但**不是把中心裁剪恢复到原图坐标**；原边界已被裁掉，不能仅通过 resize 恢复。
+可将 logits 插值到指定尺寸后取 argmax。
 
 ## 4. LoRA 微调与恢复
 
@@ -287,18 +290,65 @@ PEFT 通用 wrapper 使用 `TrainingArguments(label_names=["labels"], ...)` 明�
 以 `../../hf_cache/facebook/dinov2-small` 中的预训练权重初始化骨干，并从随机变化分割头开始训练。
 模型路径相对于仓库根目录解析，且骨干始终以 `local_files_only=True` 加载，不会连接 Hugging Face 下载。
 如需使用 base，可传 `--backbone ../../hf_cache/facebook/dinov2-base`。可指定 `--data-root`、
-`--device`、batch size、epoch、学习率、AMP 和输出目录；训练后保存完整 HF 模型、processor 与验证指标。
+batch size、epoch、学习率、AMP 和输出目录；训练后保存完整 HF 模型、processor 与验证指标。
 PSCD 可通过 `--dataset pscd --data-root data_/PSCD` 使用；数据默认处理尺寸保留各自 dataset 行为。
-每个 epoch 自动验证并保存 checkpoint，最多保留两个；结束后保存完整 HF 模型、processor、
-Trainer 状态以及标准的 train/eval JSON 指标。验证按批次累计混淆矩阵，不保留整个数据集的 logits。
+训练脚本配置为每 epoch 验证并保存 checkpoint，最多保留两个；结束后保存完整 HF 模型、processor、
+Trainer 状态以及标准的 train/eval JSON 指标。验证流式累计统计量，不保留整个数据集的 logits。
 `--gradient-accumulation-steps` 和 `--gradient-checkpointing` 可控制显存占用。
 如果已有完整变化模型，可用 `--init-model` 初始化新训练；不要把单独的 PEFT adapter 当完整模型传入。
 要恢复优化器、调度器、步数与 RNG 状态，请使用 `--resume-from-checkpoint` 指向 Trainer checkpoint 目录。
-`--device` 支持 `auto/cpu/cuda`，多卡选择由 `CUDA_VISIBLE_DEVICES` / Transformers 管理。
+设备放置由 Transformers 管理；CPU 使用 `--use-cpu`，GPU 选择使用 `CUDA_VISIBLE_DEVICES`。
+
+### 分类参数与 Transformers 原生配置
+
+[training/config.py](training/config.py) 使用三组 dataclass，由 `HfArgumentParser` 一次解析：
+
+| 参数类 | 范围 |
+|---|---|
+| `ModelArguments` | `backbone`、`init_model`、骨干冻结、随机/smoke 初始化、`class_weights`、离线加载 |
+| `DataArguments` | `dataset`、`data_root`、`image_size`、`hflip_prob`、`evaluate_test` |
+| `TrainingArguments(transformers.TrainingArguments)` | batch、epoch、优化器、学习率、调度器、AMP、梯度累积、DataLoader、验证、保存、断点恢复等原生 Trainer 配置 |
+
+`parse_args()` 返回 `(model_args, data_args, training_args)`；训练入口和模型/数据构建分别消费对应参数。
+`training_args` **直接传入 `SceneChangeTrainer`**，不再从扁平 Namespace 转换为另一份 TrainingArguments。
+`TrainingArguments` 只声明帮助分组名，**不重定义父类字段、默认值或 `__post_init__` 校验**。
+`python -m segment.demo --help` 会按上述三组显示参数。
+
+支持原生字段的下划线和连字符写法，例如 `--per_device_train_batch_size` / `--per-device-train-batch-size`。
+`--eval-strategy`、`--eval-steps`、`--save-strategy`、`--save-steps`、`--logging-steps`、`--optim`、
+`--warmup-steps`、`--metric-for-best-model` 等直接作用于 Trainer，不会被编排层丢弃或覆盖。
+训练选项只使用 HF 原生名称：`--num-train-epochs`、`--dataloader-num-workers`、
+`--per-device-train-batch-size` / `--per-device-eval-batch-size`、`--bf16` / `--fp16` 等。
+已移除 `--epochs`、`--workers`、`--batch-size`、`--amp`、`--device` 等快捷层。
+HF 的可空布尔字段需要显式值，例如 `--disable-tqdm true`。
+运行配置中的 `arguments` 按 `model` / `data` / `training` 分类记录。
+默认值完全使用当前 HF 版本；本项目训练配方集中在 [train.sh](../train.sh)，其中显式配置
+epoch 验证/保存、两份 checkpoint、持久化 worker 和验证 F1 选择，不藏在参数类中。
+`image_size` 仍是双图与标签同步中心裁剪/填充尺寸，**不是 resize**。
+
+### 参考验证指标与 DINOv3 训练
+
+二分类验证采用参考项目的**逐图计算，再取图像平均**的 `precision`、`recall`、`accuracy`、
+`f1_score`（比例值，epsilon 为 `1e-8`），不是对全数据像素求一次 P/R/F1。
+同时保留全局像素统计的 `foreground_miou` 和 `pixel_accuracy` 作为额外指标。
+忽略 padding/ignore pixels；无前景且无预测的图像按参考公式得到 F1=0。
+参考公式见 [evaluation.py](../参考资料/Robust-Scene-Change-Detection/src/robust_scene_change_detect/evaluation.py)。
+
+训练脚本通过 `--load-best-model-at-end --metric-for-best-model f1_score` 选择最佳验证 F1 checkpoint，
+并在结束时恢复该模型。
+完整任务 checkpoint 默认保留当前原生参数名，避免 Trainer 直接加载时与 DINOv3 旧格式参数名不一致。
+`--evaluate-test` 仅在训练完成后评估一次固定 test 划分，不使用 test 指标挑选模型。
+每次运行保存 [training/runner.py](training/runner.py) 生成的运行配置、数据数量和预处理设置，
+最终输出 train/eval（可选 test）指标及可独立加载的模型。
+
+本次 DINOv3 基线使用 VL-CMU-CD 固定 train/val 划分，512×512 输入、冻结 ViT-B/16、
+batch size 4、BF16、100 epochs、LR=1e-4、cosine/10% warmup、类别权重 `[0.025, 0.975]`、
+水平翻转概率 0.5。AdamW 的 weight decay 设为 0。未加入参考项目的 diff-view 训练增强和组合测试报告，
+因此是**参考验证口径的 DINOv3 基线**，不是对参考 DINOv2 全套实验的完全复现。
 
 ```bash
-python -m segment.demo --dataset vl-cmu-cd --epochs 1 --batch-size 2 --output-dir outputs/vl-demo
-python -m segment.demo --dataset pscd --data-root data_/PSCD --epochs 1
+python -m segment.demo --dataset vl-cmu-cd --num-train-epochs 1 --per-device-train-batch-size 2 --output-dir outputs/vl-demo
+python -m segment.demo --dataset pscd --data-root data_/PSCD --num-train-epochs 1
 ```
 
 `--random-backbone --max-steps 2` 可用于小型离线训练管线检查，但该随机骨干不适用于精度评估。
@@ -307,7 +357,7 @@ python -m segment.demo --dataset pscd --data-root data_/PSCD --epochs 1
 
 调试时：参数和数据构建看 [training/config.py](training/config.py)，训练入口断点放在
 [training/runner.py](training/runner.py)，损失检查、预测及验证指标断点放在
-[training/trainer.py](training/trainer.py)。默认 `--workers 0`，便于单进程调试数据加载。
+[training/trainer.py](training/trainer.py)。默认 `--dataloader-num-workers 0`，便于单进程调试数据加载。
 
 ## 6. 原项目 checkpoint 转换
 

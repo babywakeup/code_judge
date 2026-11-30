@@ -4,7 +4,7 @@ const state = { index: 0, info: null, sample: null, controller: null, generation
 
 function query(index) {
   const params = new URLSearchParams();
-  for (const key of ["variant", "split", "distance", "mask"]) params.set(key, $(key).value);
+  for (const key of ["variant", "distance", "mask"]) params.set(key, $(key).value);
   if (index !== undefined) params.set("index", index);
   return params;
 }
@@ -28,10 +28,8 @@ function buttons() {
 function renderImages() {
   if (!state.sample) return;
   const images = state.sample.images;
-  // Ground truth is aligned to its source coordinates, not always to After.
-  const overlayTarget = state.sample.mask === "t0" ? "before" : "after";
-  for (const key of ["before", "after", "label"]) {
-    $(key).src = $("overlay").checked && key === overlayTarget ? images.overlay : images[key];
+  for (const key of ["reference", "query", "label"]) {
+    $(key).src = $("overlay").checked && key === "query" ? images.overlay : images[key];
     $("download-" + key).href = images[key];
     $("download-" + key).download = state.sample.filename.replace(/\.png$/, "." + key + ".png");
   }
@@ -43,7 +41,9 @@ function render(sample) {
   $("position").textContent = `${sample.index + 1} / ${sample.total}`;
   $("size").textContent = sample.processed_size.join(" × ");
   $("ratio").textContent = (sample.changed_ratio * 100).toFixed(2) + "%";
-  const crop = sample.crop_before === null ? "整图" : `Before crop ${sample.crop_before} → After crop ${sample.crop_after}`;
+  $("reference-source").textContent = sample.reference_source;
+  $("query-source").textContent = sample.query_source;
+  const crop = sample.crop_before === null ? "整图" : `t0 crop ${sample.crop_before} · t1 crop ${sample.crop_after}`;
   $("detail").textContent = `${sample.original} · ${crop} · ${sample.changed_pixels.toLocaleString()} / ${sample.pixels.toLocaleString()} 变化像素`;
   $("index").value = $("scrubber").value = sample.index;
   document.body.classList.toggle("wide", sample.variant === "full");
@@ -92,7 +92,7 @@ function move(delta) {
   state.index += delta;
   load();
 }
-for (const key of ["variant", "split", "mask", "distance"]) $(key).addEventListener("change", () => {
+for (const key of ["variant", "mask", "distance"]) $(key).addEventListener("change", () => {
   state.info = null;
   load(true);
 });

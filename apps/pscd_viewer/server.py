@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image
 import torch
 
-from segment.data import CroppedPSCD, DiffViewPSCD, PSCD
+from segment.data import ProcessedDataset, CroppedPSCD, DiffViewPSCD, PSCD
 
 STATIC = Path(__file__).parent / "static"
 DEFAULT_ROOT = Path(__file__).resolve().parents[2] / "data_" / "PSCD"
@@ -33,15 +33,13 @@ class Viewer:
         self.filenames = tuple(filenames) if filenames is not None else None
         self.lock = Lock()
         # Fail early for incorrect roots, rather than serving an unusable page.
-        initial = self.dataset("cropped", "test", 1, "t0")
+        initial = self.dataset("cropped", 1, "t0")
         self.root = initial.root
 
     @staticmethod
-    def options(variant="cropped", split="test", distance="1", mask="t0"):
+    def options(variant="cropped", distance="1", mask="t0"):
         if variant not in {"full", "cropped", "diff"}:
             raise ValueError("Unknown dataset variant")
-        if split not in {"train", "val", "test"}:
-            raise ValueError("Unknown split")
         if mask not in {"t0", "t1"}:
             raise ValueError("mask must be t0 or t1")
         distance = int(distance)
@@ -49,23 +47,23 @@ class Viewer:
             raise ValueError("distance must be between -3 and 3")
         if variant == "diff" and mask != "t0":
             raise ValueError("Diff-view labels must use t0 coordinates")
-        return variant, split, distance, mask
+        return variant, distance, mask
 
     @lru_cache(maxsize=12)
-    def dataset(self, variant, split, distance, mask):
+    def dataset(self, variant, distance, mask):
         cls = {"full": PSCD, "cropped": CroppedPSCD, "diff": DiffViewPSCD}[variant]
         options = dict(mask_source=mask, filenames=self.filenames)
         if variant == "diff":
             options["adjacent_distance"] = distance
-        return cls(self.root, mode=split, **options)
+        return cls(self.root, **options)
 
     def info(self, **params):
         options = self.options(**params)
         dataset = self.dataset(*options)
-        return dict(root=str(dataset.root), variant=options[0], split=options[1],
+        return dict(root=str(dataset.root), variant=options[0],
                     total=len(dataset), originals=len(dataset.original_filenames),
                     crops_per_image=getattr(dataset, "crops_per_image", getattr(dataset, "crop_num", 1)),
-                    stride=getattr(dataset, "stride", None), distance=options[2], mask=options[3])
+                    stride=getattr(dataset, "stride", None), distance=options[1], mask=options[2])
 
     def sample(self, index="0", **params):
         options = self.options(**params)
@@ -74,8 +72,8 @@ class Viewer:
             return self._sample(index, *options)
 
     @lru_cache(maxsize=6)
-    def _sample(self, index, variant, split, distance, mask):
-        dataset = self.dataset(variant, split, distance, mask)
+    def _sample(self, index, variant, distance, mask):
+        dataset = self.dataset(variant, distance, mask)
         if not 0 <= index < len(dataset):
             raise IndexError("Sample index out of range")
         per_image = getattr(dataset, "crops_per_image", getattr(dataset, "crop_num", 1))
@@ -87,20 +85,17 @@ class Viewer:
             crop_after = crop_before + (distance if variant == "diff" else 0)
         with Image.open(dataset.root / "t0" / original) as image:
             original_size = list(image.size)
-        # Deliberately use __getitem__: show exactly the post-processor geometry,
-        # not raw PNGs or a separate approximation of the dataset pipeline.
         with torch.no_grad():
-            sample = dataset[index]
-        before, after = (
+            sample = ProcessedDataset(dataset)[index]
+        reference, query = (
             sample[key].permute(1, 2, 0).mul(255).round().clamp(0, 255).to(torch.uint8).numpy()
             for key in ("pixel_values", "pixel_values_pair")
         )
         labels = sample["labels"].numpy()
         foreground = labels == 1
         label_rgb = np.repeat((foreground.astype(np.uint8) * 255)[..., None], 3, axis=-1)
-        overlay_base = before if mask == "t0" else after
-        overlay = overlay_base.copy()
-        overlay[foreground] = np.rint(overlay_base[foreground] * 0.55 + np.array([255, 75, 110]) * 0.45).astype(np.uint8)
+        overlay = query.copy()
+        overlay[foreground] = np.rint(query[foreground] * 0.55 + np.array([255, 75, 110]) * 0.45).astype(np.uint8)
         height, width = labels.shape
         suffix = "" if crop_before is None else (
             f".{crop_before}-{crop_after}" if variant == "diff" else f".{crop_before}"
@@ -108,13 +103,14 @@ class Viewer:
         return dict(index=index, total=len(dataset), original=original,
                     filename=f"{Path(original).stem}{suffix}.png",
                     image_index=image_index, crop_before=crop_before, crop_after=crop_after,
-                    variant=variant, split=split, mask=mask, distance=distance,
+                    reference_source="t1" if mask == "t0" else "t0", query_source=mask,
+                    variant=variant, mask=mask, distance=distance,
                     stride=getattr(dataset, "stride", None),
                     original_size=original_size, processed_size=[width, height],
                     resized=variant != "full" and original_size != [1024, 224],
                     changed_pixels=int(foreground.sum()), pixels=int(labels.size),
                     changed_ratio=float(foreground.mean()),
-                    images=dict(before=png_url(before), after=png_url(after),
+                    images=dict(reference=png_url(reference), query=png_url(query),
                                 label=png_url(label_rgb), overlay=png_url(overlay)))
 
 
@@ -125,7 +121,7 @@ def make_server(viewer, host="127.0.0.1", port=7877):
             try:
                 if url.path in {"/api/info", "/api/sample"}:
                     query = parse_qs(url.query, keep_blank_values=True)
-                    allowed = {"variant", "split", "distance", "mask"}
+                    allowed = {"variant", "distance", "mask"}
                     if url.path == "/api/sample":
                         allowed.add("index")
                     if set(query) - allowed or any(len(v) != 1 for v in query.values()):
@@ -164,7 +160,7 @@ def make_server(viewer, host="127.0.0.1", port=7877):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="PSCD 处理后 Before / After / Label RGB 查看器")
+    parser = argparse.ArgumentParser(description="PSCD 处理后 Reference / Query / Label RGB 查看器")
     parser.add_argument("--dataset", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7877)

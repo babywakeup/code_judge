@@ -9,43 +9,34 @@ from pathlib import Path
 from collections.abc import Sequence
 
 import numpy as np
-import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
-from ..models.scene_change import SceneChangeProcessor
-from .splits import PSCD_SPLITS
 
 
 class PSCD(Dataset):
-    """Full-image PSCD dataset returning model-ready tensors without a batch axis.
+    """Full-image PSCD dataset returning raw RGB arrays and binary masks.
 
     ``root`` may be the extracted PSCD directory or its immediate parent.
-    ``filenames`` overrides the fixed split for local subsets/tests. By default
-    labels come from mask_t0, with every nonzero value mapped to class 1.
-    The default processor scales RGB to [0,1], center-crops to multiples of 14,
-    and performs no mean/std normalization. Use get_raw_sample for full pixels.
+    ``filenames`` selects a subset of the available panoramas. By default
+    labels come from mask_t0, with every nonzero value encoded as 255.
     """
 
-    def __init__(self, root=None, mode="train", *, processor=None,
-                 filenames: Sequence[str] | None = None, mask_source="t0",
-                 hflip_prob=0.0):
-        if mode not in PSCD_SPLITS:
-            raise ValueError("mode must be train, val or test")
+    def __init__(self, root=None, *, filenames: Sequence[str] | None = None,
+                 mask_source="t0"):
         if mask_source not in {"t0", "t1"}:
             raise ValueError("mask_source must be t0 or t1")
-        if not 0 <= hflip_prob <= 1:
-            raise ValueError("hflip_prob must be in [0,1]")
         if root is None:
             root = Path(__file__).resolve().parents[2] / "data_" / "PSCD"
         self.root = Path(root).expanduser().resolve()
         if not (self.root / "t0").is_dir() and (self.root / "PSCD" / "t0").is_dir():
             self.root /= "PSCD"
-        self.mode = mode
         self.mask_source = mask_source
-        self.hflip_prob = hflip_prob
-        self.processor = processor if processor is not None else SceneChangeProcessor()
-        self.original_filenames = tuple(PSCD_SPLITS[mode] if filenames is None else filenames)
+        if filenames is None:
+            if not (self.root / "t0").is_dir():
+                raise FileNotFoundError(f"Missing PSCD directory: {self.root / 't0'}")
+            filenames = sorted(path.name for path in (self.root / "t0").glob("*.png") if path.is_file())
+        self.original_filenames = tuple(filenames)
         if not self.original_filenames:
             raise ValueError("Dataset must contain at least one filename")
         if len(set(self.original_filenames)) != len(self.original_filenames):
@@ -84,19 +75,21 @@ class PSCD(Dataset):
             raise ValueError(f"PSCD mask must be single-channel: {name}")
         if images[0].shape != images[1].shape or mask.shape != images[0].shape[:2]:
             raise ValueError(f"PSCD image/mask dimensions differ: {name}")
-        return images[0], images[1], (mask > 0).astype(np.int64)
+        return images[0], images[1], (mask > 0).astype(np.uint8) * 255
+
+    def spatial_size(self, index: int) -> tuple[int, int]:
+        name = self.original_filenames[self._index(index)]
+        with Image.open(self.root / self.mask_source / name) as image:
+            return image.height, image.width
 
     def get_raw_sample(self, index):
-        """Return uint8 HWC before/after and int64 HW labels, before processing."""
+        """Return uint8 HWC before/after and uint8 HW labels (0/255), before processing."""
         return self._load(self._index(index))
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> dict[str, np.ndarray]:
         before, after, labels = self.get_raw_sample(index)
-        if self.hflip_prob and torch.rand(()).item() < self.hflip_prob:
-            before, after, labels = (np.flip(x, axis=1).copy() for x in (before, after, labels))
-        batch = self.processor(before, after, segmentation_maps=labels,
-                               input_data_format="channels_last", return_tensors="pt")
-        return {key: value.squeeze(0) for key, value in batch.items()}
+        reference, query = (after, before) if self.mask_source == "t0" else (before, after)
+        return {"reference": reference, "query": query, "labels": labels}
 
 
 class CroppedPSCD(PSCD):
@@ -107,11 +100,11 @@ class CroppedPSCD(PSCD):
     This changes aspect ratio when the source is not already 224x1024.
     """
 
-    def __init__(self, root=None, mode="train", *, crop_num=15,
+    def __init__(self, root=None, *, crop_num=15,
                  resize_panorama=True, **kwargs):
         if not isinstance(crop_num, int) or not 2 <= crop_num <= 801:
             raise ValueError("crop_num must be an integer between 2 and 801")
-        super().__init__(root, mode, **kwargs)
+        super().__init__(root, **kwargs)
         self.resize_panorama = resize_panorama
         self.crop_num = crop_num
         self.stride = (1024 - 224) // (crop_num - 1)
@@ -125,8 +118,8 @@ class CroppedPSCD(PSCD):
                 np.array(Image.fromarray(x).resize((1024, 224), Image.Resampling.BILINEAR))
                 for x in (before, after)
             )
-            labels = np.array(Image.fromarray(labels.astype(np.uint8)).resize(
-                (1024, 224), Image.Resampling.NEAREST)).astype(np.int64)
+            labels = np.array(Image.fromarray(labels).resize(
+                (1024, 224), Image.Resampling.NEAREST))
         return before, after, labels
 
     @property
@@ -136,6 +129,10 @@ class CroppedPSCD(PSCD):
 
     def __len__(self):
         return len(self.original_filenames) * self.crop_num
+
+    def spatial_size(self, index: int) -> tuple[int, int]:
+        self._index(index)
+        return 224, 224
 
     def _crop(self, sample, crop):
         if sample[0].shape[:2] != (224, 1024):
@@ -155,10 +152,10 @@ class DiffViewPSCD(CroppedPSCD):
     Distances of +1/-1 shift the crop window by +57/-57 pixels by default.
     """
 
-    def __init__(self, root=None, mode="train", *, adjacent_distance=1, **kwargs):
+    def __init__(self, root=None, *, adjacent_distance=1, **kwargs):
         if kwargs.get("mask_source", "t0") != "t0":
             raise ValueError("DiffViewPSCD requires mask_source=t0")
-        super().__init__(root, mode, **kwargs)
+        super().__init__(root, **kwargs)
         if not isinstance(adjacent_distance, int):
             raise ValueError("adjacent_distance must be an integer")
         if abs(adjacent_distance) >= self.crop_num or abs(adjacent_distance) * self.stride >= 224:

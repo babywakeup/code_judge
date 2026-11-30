@@ -5,12 +5,12 @@ from .training.runner import train
 
 
 def main(argv=None):
-    args = parse_args(argv)
-    if args.smoke:
+    model_args, data_args, training_args = parse_args(argv)
+    if model_args.smoke:
         from .tools.smoke import run_smoke
 
-        return run_smoke(args)
-    return train(args)
+        return run_smoke(model_args, data_args, training_args)
+    return train(model_args, data_args, training_args)
 
 
 if __name__ == "__main__":

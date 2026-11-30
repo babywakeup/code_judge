@@ -17,7 +17,7 @@ from PIL import Image
 import torch
 
 from apps.vl_cmu_cd_viewer.server import Viewer, make_server
-from segment.data import DiffViewVLCMUCD, VLCMUCD
+from segment.data import DiffViewVLCMUCD, ProcessedDataset, VLCMUCD
 
 
 def decode(url):
@@ -54,8 +54,8 @@ class VLCMUCDViewerTests(unittest.TestCase):
 
     def test_processed_images_match_dataset(self):
         result = self.viewer.sample(index=0)
-        source = VLCMUCD(self.parent, mode="test")[0]
-        for key, source_key in (("before", "pixel_values"), ("after", "pixel_values_pair")):
+        source = ProcessedDataset(VLCMUCD(self.parent))[0]
+        for key, source_key in (("reference", "pixel_values"), ("query", "pixel_values_pair")):
             expected = source[source_key].permute(1, 2, 0).mul(255).round().to(torch.uint8).numpy()
             np.testing.assert_array_equal(decode(result["images"][key]), expected)
         label = decode(result["images"]["label"])
@@ -65,17 +65,20 @@ class VLCMUCDViewerTests(unittest.TestCase):
         self.assertIs(self.viewer.sample(index=0), result)
 
     def test_info_and_diff_pairs(self):
-        info = self.viewer.info(variant="paired", split="test")
-        self.assertEqual((info["total"], info["originals"]), (3, 2))
-        diff = self.viewer.sample(index=0, variant="diff", split="test", distance="1")
+        info = self.viewer.info(variant="paired")
+        self.assertEqual((info["total"], info["originals"]), (24, 4))
+        diff = self.viewer.sample(index=0, variant="diff", distance="1")
         self.assertEqual(diff["filename"], "000_1_00.01_0.png")
-        self.assertEqual((diff["before_file"], diff["after_file"]),
+        self.assertEqual((diff["query_file"], diff["reference_file"]),
                          ("000_1_00_0.png", "000_1_01_0.png"))
         self.assertEqual(diff["group"], "000")
         self.assertEqual(diff["sequences"], "00.01")
-        self.assertEqual(len(DiffViewVLCMUCD(self.parent, mode="test")), 1)
+        self.assertEqual(diff["total"], len(DiffViewVLCMUCD(self.parent)))
+        self.assertEqual(diff["total"], 17)
+        train_source_sample = self.viewer.sample(index=2)
+        self.assertEqual(train_source_sample["query_file"], "001_1_00_0.png")
         overlay = decode(diff["images"]["overlay"])
-        before = decode(diff["images"]["before"])
+        before = decode(diff["images"]["query"])
         foreground = decode(diff["images"]["label"])[..., 0] > 0
         np.testing.assert_array_equal(overlay[~foreground], before[~foreground])
 
@@ -92,13 +95,13 @@ class VLCMUCDViewerTests(unittest.TestCase):
                 self.assertIn(content_type, response.headers["Content-Type"])
                 self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
                 self.assertTrue(response.read())
-        with urlopen(base + "/api/sample?variant=diff&split=test&distance=1&index=0") as response:
+        with urlopen(base + "/api/sample?variant=diff&distance=1&index=0") as response:
             sample = json.load(response)
-        self.assertEqual(sample["after_file"], "000_1_01_0.png")
+        self.assertEqual(sample["reference_file"], "000_1_01_0.png")
         for path, status in (("/../../segment/LICENSE", 404),
                              ("/api/sample?index=-1", 400),
                              ("/api/info?root=/etc", 400),
-                             ("/api/info?split=test&split=train", 400),
+                             ("/api/info?split=test", 400),
                              ("/api/info?variant=diff&distance=0", 400)):
             with self.assertRaises(HTTPError) as caught:
                 urlopen(base + path)

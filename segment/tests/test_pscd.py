@@ -11,8 +11,7 @@ from torch.utils.data import DataLoader
 from transformers import Dinov2Config
 
 from segment import SceneChangeConfig, SceneChangeForSemanticSegmentation
-from segment.data import PSCD, CroppedPSCD, DiffViewPSCD
-from segment.data.splits import PSCD_SPLITS
+from segment.data import PSCD, CroppedPSCD, DiffViewPSCD, ProcessedDataset
 
 
 class PSCDTests(unittest.TestCase):
@@ -37,26 +36,38 @@ class PSCDTests(unittest.TestCase):
     def dataset(self, cls=CroppedPSCD, **kwargs):
         return cls(self.root, filenames=[self.name], **kwargs)
 
-    def test_splits(self):
-        self.assertEqual({k: len(v) for k, v in PSCD_SPLITS.items()},
-                         {"train": 616, "val": 77, "test": 77})
-        groups = [set(v) for v in PSCD_SPLITS.values()]
-        self.assertEqual(len(set.union(*groups)), 770)
-        self.assertFalse(groups[0] & groups[1] or groups[0] & groups[2] or groups[1] & groups[2])
-        self.assertEqual(PSCD_SPLITS["val"][0], "00000001.png")
-        self.assertEqual(PSCD_SPLITS["test"][0], "00000007.png")
+    def test_discovers_all_panoramas(self):
+        first = self.name
+        self.name = "00000007.png"
+        self.write(self.before, self.after, self.mask)
+        self.assertEqual(PSCD(self.root).filenames, (first, self.name))
+        self.assertEqual(len(CroppedPSCD(self.root)), 30)
+        self.assertEqual(len(DiffViewPSCD(self.root)), 28)
 
     def test_full_and_nested_root(self):
         dataset = PSCD(self.root.parent, filenames=[self.name])
         self.assertEqual(dataset.root, self.root)
+        self.assertEqual(dataset.spatial_size(0), (224, 1024))
+        self.assertEqual(ProcessedDataset(dataset).output_size(0), (224, 1022))
         before, _, labels = dataset.get_raw_sample(0)
         np.testing.assert_array_equal(before, self.before)
-        self.assertEqual(labels.dtype, np.int64)
-        self.assertTrue(np.all(labels == 1))
-        sample = dataset[0]
+        self.assertEqual(labels.dtype, np.uint8)
+        self.assertTrue(np.all(labels == 255))
+        raw = dataset[0]
+        self.assertEqual(set(raw), {"reference", "query", "labels"})
+        np.testing.assert_array_equal(raw["reference"], self.after)
+        np.testing.assert_array_equal(raw["query"], self.before)
+        sample = ProcessedDataset(dataset)[0]
+        self.assertEqual(set(sample), {"pixel_values", "pixel_values_pair", "labels"})
+        torch.testing.assert_close(sample["pixel_values"] + sample["pixel_values_pair"],
+                                   torch.ones_like(sample["pixel_values"]))
+        self.assertGreater(sample["pixel_values"][0, 0, 0], sample["pixel_values_pair"][0, 0, 0])
         self.assertEqual(sample["pixel_values"].shape, (3, 224, 1022))
         self.assertEqual(sample["labels"].dtype, torch.int64)
-        self.assertTrue(torch.all(self.dataset(PSCD, mask_source="t1")[0]["labels"] == 0))
+        self.assertTrue(torch.all(sample["labels"] == 1))
+        alternate = ProcessedDataset(self.dataset(PSCD, mask_source="t1"))[0]
+        torch.testing.assert_close(alternate["pixel_values_pair"], sample["pixel_values"])
+        self.assertTrue(torch.all(alternate["labels"] == 0))
 
     def test_aligned_crops_and_batch(self):
         dataset = self.dataset()
@@ -70,7 +81,7 @@ class PSCDTests(unittest.TestCase):
             np.testing.assert_array_equal(before, self.before[:, start:start + 224])
             np.testing.assert_array_equal(after, self.after[:, start:start + 224])
             self.assertEqual(labels.shape, (224, 224))
-        batch = next(iter(DataLoader(dataset, batch_size=2)))
+        batch = next(iter(DataLoader(ProcessedDataset(dataset), batch_size=2)))
         self.assertEqual(batch["pixel_values"].shape, (2, 3, 224, 224))
         self.assertEqual(batch["pixel_values"].dtype, torch.float32)
         self.assertEqual(batch["labels"].shape, (2, 224, 224))
@@ -88,7 +99,7 @@ class PSCDTests(unittest.TestCase):
                 paired_start = start + distance * 57
                 np.testing.assert_array_equal(before, self.before[:, start:start + 224])
                 np.testing.assert_array_equal(after, self.after[:, paired_start:paired_start + 224])
-                expected = np.ones((224, 224), dtype=np.int64)
+                expected = np.full((224, 224), 255, dtype=np.uint8)
                 if distance > 0:
                     expected[:, :distance * 57] = 0
                 elif distance < 0:
@@ -102,13 +113,13 @@ class PSCDTests(unittest.TestCase):
         self.write(before, before, mask)
         sample = self.dataset().get_raw_sample(14)
         self.assertEqual(sample[0].shape, (224, 224, 3))
-        self.assertTrue(set(np.unique(sample[2])) <= {0, 1})
+        self.assertTrue(set(np.unique(sample[2])) <= {0, 255})
         with self.assertRaises(ValueError):
             self.dataset(resize_panorama=False)[0]
 
     def test_synchronized_flip(self):
-        plain = self.dataset()[0]
-        flipped = self.dataset(hflip_prob=1)[0]
+        plain = ProcessedDataset(self.dataset())[0]
+        flipped = ProcessedDataset(self.dataset(), hflip_prob=1)[0]
         for key in plain:
             torch.testing.assert_close(flipped[key], plain[key].flip(-1))
 
@@ -119,16 +130,17 @@ class PSCDTests(unittest.TestCase):
         for crop_num in (1, 802, 1.5):
             with self.assertRaises(ValueError):
                 self.dataset(crop_num=crop_num)
-        for kwargs in ({"mode": "bad"}, {"hflip_prob": 2}, {"mask_source": "bad"}):
-            with self.assertRaises(ValueError):
-                self.dataset(**kwargs)
+        with self.assertRaises(ValueError):
+            self.dataset(mask_source="bad")
+        with self.assertRaises(ValueError):
+            ProcessedDataset(self.dataset(), hflip_prob=2)
         with self.assertRaises(FileNotFoundError):
             PSCD(self.root, filenames=["missing.png"])
         with self.assertRaises(ValueError):
             PSCD(self.root, filenames=["../bad.png"])
         with self.assertRaises(IndexError):
             self.dataset()[15]
-        torch.testing.assert_close(self.dataset()[-1]["labels"], self.dataset()[14]["labels"])
+        np.testing.assert_array_equal(self.dataset()[-1]["labels"], self.dataset()[14]["labels"])
 
     def test_model_loss_and_backward(self):
         torch.set_num_threads(2)
@@ -137,7 +149,7 @@ class PSCDTests(unittest.TestCase):
         config = SceneChangeConfig(backbone_config=backbone, feature_layer=0,
                                    classifier_relu=False, dropout=0)
         model = SceneChangeForSemanticSegmentation(config)
-        batch = next(iter(DataLoader(self.dataset(), batch_size=1)))
+        batch = next(iter(DataLoader(ProcessedDataset(self.dataset()), batch_size=1)))
         output = model(**batch)
         self.assertEqual(output.logits.shape, (1, 2, 224, 224))
         self.assertTrue(torch.isfinite(output.loss))

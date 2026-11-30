@@ -1,6 +1,6 @@
 # PSCD 处理后数据 Viewer
 
-并排展示一组 **Before RGB / After RGB / Label RGB**，直接读取
+并排展示一组 **Reference RGB / Query RGB / Label RGB**，直接读取
 `segment.data` 的模型输入处理结果，不加载模型、不进行预测、不写数据文件。
 
 仓库根目录运行（使用安装了 segment 依赖的 Python）：
@@ -21,8 +21,8 @@ python -m apps.pscd_viewer --dataset /path/to/PSCD --port 7877 --no-browser
 
 ## 功能
 
-- Full / Cropped / Diff view 三种模式；train / val / test 固定划分。
-- Before / After / Label 三联图：label 黑色=0 未变化，白色=1 变化，导出为 RGB PNG。
+- Full / Cropped / Diff view 三种模式；全量浏览 770 张原图及其派生配对。
+- Reference / Query / Label 三联图：label 黑色=0 未变化，白色=1 变化，导出为 RGB PNG。
 - 显示原图名、裁剪块编号、处理尺寸、样本数和变化像素占比。
 - 样本翻页、索引跳转、滑动定位、上一/下一原图组。
 - 错位距离 −3…+3（每档 57 像素）；Diff view 固定使用 mask_t0。
@@ -33,13 +33,13 @@ python -m apps.pscd_viewer --dataset /path/to/PSCD --port 7877 --no-browser
 
 ## 处理与显示
 
-服务调用 `dataset[index]`，即使用真实 processor 输出，再将 `[0,1]` RGB
+服务调用 `ProcessedDataset(dataset)[index]`，即使用真实 processor 输出，再将 `[0,1]` RGB
 还原到 uint8 显示；标签按类别 ID 着色，不是直接展示原始 PNG。
 增强关闭，不做 ImageNet normalization。
 
 Cropped 和 Diff view 会按当前数据协议先将高分辨率原图缩放到 1024×224，
-再生成 224×224 块。Full 模式只按 patch size 中心裁剪（本地原图输出为
-4088×1148），不会缩放成小图；浏览器仅按卡片大小缩小显示。
+再生成 224×224 块。Full 模式将宽高缩放至最近的 patch 倍数，本地原图输出为
+4102×1148；浏览器按卡片大小缩小显示。
 高分辨率适配并非作者已验证的原始预处理，细节见
 [../../segment/data/README.md](../../segment/data/README.md)。
 
@@ -52,3 +52,5 @@ Cropped 和 Diff view 会按当前数据协议先将高分辨率原图缩放到 
 ```bash
 python -m unittest tests.test_pscd_viewer -v
 ```
+
+`images.reference` 对应 `pixel_values`，`images.query` 对应 `pixel_values_pair`，标签叠加在 Query 上。

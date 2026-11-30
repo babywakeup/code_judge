@@ -1,6 +1,10 @@
 """Offline Trainer, CLI layout, metrics and resumable training regressions."""
 
 import json
+import importlib.util
+from contextlib import redirect_stdout
+from dataclasses import fields
+from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,16 +12,18 @@ from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
+from safetensors import safe_open
 import torch
-from transformers import Dinov2Config, EvalPrediction, Trainer, TrainingArguments
+from transformers import DINOv3ViTConfig, Dinov2Config, EvalPrediction, Trainer, TrainingArguments
 
 from segment import SceneChangeConfig, SceneChangeForSemanticSegmentation, SceneChangeProcessor
 from segment.demo import main
 from segment.models.assets import resolve_local_backbone
 from segment.models.scene_change.peft_utils import get_lora_config
-from segment.training import SceneChangeTrainer
-from segment.training.config import make_model_and_processor, parse_args
-from segment.training.trainer import SegmentationMetrics, prediction_masks
+from segment.training import DataArguments, ModelArguments, SceneChangeTrainer
+from segment.training import TrainingArguments as SceneChangeTrainingArguments
+from segment.training.config import make_backbone_processor, make_model_and_processor, parse_args
+from segment.training.trainer import ReferenceChangeMetrics, SegmentationMetrics, prediction_masks
 
 
 def tiny_model(**kwargs):
@@ -68,7 +74,7 @@ class TrainingTests(unittest.TestCase):
 
     def test_smoke_does_not_require_cached_backbone(self):
         with patch("segment.training.config.resolve_local_backbone", side_effect=AssertionError("Must stay offline")):
-            output = main(["--smoke", "--device", "cpu"])
+            output = main(["--smoke", "--use-cpu"])
         self.assertEqual(tuple(output.logits.shape), (1, 2, 56, 56))
         self.assertTrue(torch.isfinite(output.loss))
 
@@ -92,6 +98,172 @@ class TrainingTests(unittest.TestCase):
         masks = prediction_masks((logits, torch.ones(1)), torch.zeros(1, 28, 28, dtype=torch.long))
         self.assertEqual(tuple(masks.shape), (1, 28, 28))
         self.assertTrue(masks.eq(1).all())
+
+    def test_reference_metrics_match_upstream_per_image_average(self):
+        reference = Path(__file__).resolve().parents[2] / "参考资料/Robust-Scene-Change-Detection/src/robust_scene_change_detect/evaluation.py"
+        if not reference.is_file():
+            self.skipTest("Local reference checkout is not available")
+        spec = importlib.util.spec_from_file_location("reference_evaluation", reference)
+        upstream = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(upstream)
+        labels = np.zeros((3, 3, 3), dtype=np.int64)
+        labels[:, 0, 0] = 1
+        labels[2, 2, 2] = 255
+        masks = np.zeros_like(labels)
+        masks[0, 0, 0] = 1
+        masks[1] = 1
+        expected = []
+        for pred, target in zip(masks, labels):
+            valid = target != 255
+            expected.append(upstream.change_mask_metric(pred[valid], target[valid]))
+        metric = ReferenceChangeMetrics()
+        self.assertEqual(metric(EvalPrediction(predictions=masks[:1], label_ids=labels[:1])), {})
+        result = metric(EvalPrediction(predictions=masks[1:], label_ids=labels[1:]), compute_result=True)
+        for name in ("precision", "recall", "accuracy", "f1_score"):
+            self.assertAlmostEqual(result[name], np.mean([sample[name] for sample in expected]), places=14)
+        self.assertNotAlmostEqual(result["precision"], 2 / 10)
+        self.assertEqual(metric.image_count, 0)
+        self.assertFalse(metric.confusion.any())
+
+    def test_reference_metrics_ignore_all_padding_and_define_empty_foreground(self):
+        metric = ReferenceChangeMetrics()
+        labels = np.full((1, 2, 2), 255)
+        result = metric(EvalPrediction(predictions=np.ones_like(labels), label_ids=labels), compute_result=True)
+        for name in ("precision", "recall", "accuracy", "f1_score"):
+            self.assertEqual(result[name], 0)
+        zeros = np.zeros_like(labels)
+        result = metric(EvalPrediction(predictions=zeros, label_ids=zeros), compute_result=True)
+        self.assertEqual(result["accuracy"], 1)
+        self.assertEqual(result["f1_score"], 0)  # Reference behavior, not empty-mask F1=1.
+
+    def test_dinov3_training_processor_inherits_intensity_and_resizes_longest_edge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = {"do_normalize": True, "do_rescale": True, "rescale_factor": 1 / 255,
+                        "image_mean": [0.485, 0.456, 0.406], "image_std": [0.229, 0.224, 0.225],
+                        "size": {"longest_edge": 224}, "resample": 3}
+            DINOv3ViTConfig().save_pretrained(directory)
+            (Path(directory) / "preprocessor_config.json").write_text(json.dumps(settings))
+            config = SceneChangeConfig(backbone_config=DINOv3ViTConfig(), backbone_name_or_path=directory)
+            processor = make_backbone_processor(config)
+            self.assertTrue(processor.do_normalize)
+            self.assertEqual(processor.size, {"longest_edge": 224})
+            self.assertEqual(processor.resample, 3)
+            self.assertTrue(processor.antialias)
+            images = np.zeros((32, 48, 3), dtype=np.uint8)
+            batch = processor(images, images, segmentation_maps=np.zeros((32, 48), dtype=np.int64))
+            self.assertEqual(tuple(batch.pixel_values.shape), (1, 3, 144, 224))
+            expected = -torch.tensor(settings["image_mean"]) / torch.tensor(settings["image_std"])
+            torch.testing.assert_close(batch.pixel_values[0, :, 0, 0], expected)
+
+    def test_reference_training_options_select_best_f1(self):
+        model, data, training = parse_args(["--use-cpu", "--lr-scheduler-type", "cosine", "--warmup-ratio", "0.1",
+                                           "--class-weights", "0.025", "0.975", "--load-best-model-at-end",
+                                           "--eval-strategy", "epoch", "--save-strategy", "epoch",
+                                           "--metric-for-best-model", "f1_score"])
+        self.assertIsInstance(model, ModelArguments)
+        self.assertIsInstance(data, DataArguments)
+        self.assertIsInstance(training, SceneChangeTrainingArguments)
+        self.assertIsInstance(training, TrainingArguments)
+        self.assertEqual(model.class_weights, [0.025, 0.975])
+        self.assertEqual(training.lr_scheduler_type.value, "cosine")
+        self.assertEqual(training.warmup_ratio, 0.1)
+        self.assertTrue(training.load_best_model_at_end)
+        self.assertEqual(training.metric_for_best_model, "f1_score")
+        self.assertTrue(training.greater_is_better)
+
+    def test_training_fields_are_inherited_and_native_spellings_are_equivalent(self):
+        parent_fields = {item.name: item for item in fields(TrainingArguments)}
+        self.assertEqual(len(fields(SceneChangeTrainingArguments)), len(parent_fields))
+        for item in fields(SceneChangeTrainingArguments):
+            self.assertIs(item, parent_fields[item.name], item.name)
+        self.assertNotIn("__init__", SceneChangeTrainingArguments.__dict__)
+        self.assertNotIn("__post_init__", SceneChangeTrainingArguments.__dict__)
+        flags = ["--use-cpu", "--learning-rate", "0.0001", "--weight-decay", "0",
+                 "--warmup-ratio", "0.1", "--seed", "123", "--per-device-train-batch-size", "4",
+                 "--per-device-eval-batch-size", "4", "--num-train-epochs", "100", "--dataloader-num-workers", "1",
+                 "--lr-scheduler-type", "cosine", "--load-best-model-at-end", "--eval-strategy", "epoch",
+                 "--save-strategy", "epoch", "--metric-for-best-model", "f1_score"]
+        _, _, hyphenated = parse_args(flags)
+        _, _, native = parse_args(["--" + value[2:].replace("-", "_") if value.startswith("--") else value
+                                   for value in flags])
+        for name in ("per_device_train_batch_size", "per_device_eval_batch_size", "num_train_epochs",
+                     "dataloader_num_workers", "dataloader_persistent_workers", "lr_scheduler_type",
+                     "load_best_model_at_end", "metric_for_best_model", "greater_is_better", "learning_rate",
+                     "weight_decay", "warmup_ratio", "seed", "data_seed", "max_steps"):
+            self.assertEqual(getattr(hyphenated, name), getattr(native, name), name)
+        self.assertEqual(native.max_steps, -1)
+        self.assertIsNone(native.data_seed)  # Keep the parent's default; Trainer handles its fallback.
+
+    def test_native_arguments_reach_trainer_without_conversion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, args = parse_args([
+                "--use_cpu", "--output_dir", directory, "--max_steps", "1", "--num_train_epochs", "2.5",
+                "--per_device_train_batch_size", "2", "--per_device_eval_batch_size", "1",
+                "--eval_strategy", "steps", "--eval_steps", "1", "--save_strategy", "steps", "--save_steps", "1",
+                "--load_best_model_at_end", "--metric_for_best_model", "foreground_miou",
+                "--warmup_steps", "1", "--optim", "adamw_torch", "--logging_steps", "1", "--report_to", "none",
+                "--gradient_checkpointing", "--gradient_checkpointing_kwargs", '{"use_reentrant": false}',
+                "--seed", "13", "--data_seed", "17", "--disable_tqdm", "true",
+            ])
+            trainer = SceneChangeTrainer(model=tiny_model(), args=args, train_dataset=examples(), eval_dataset=examples())
+            self.assertIs(trainer.args, args)
+            self.assertEqual(args.device.type, "cpu")
+            self.assertEqual(args.num_train_epochs, 2.5)
+            self.assertEqual(args.per_device_eval_batch_size, 1)
+            self.assertEqual(args.data_seed, 17)
+            self.assertEqual(args.gradient_checkpointing_kwargs, {"use_reentrant": False})
+            self.assertEqual(args.metric_for_best_model, "foreground_miou")
+            self.assertEqual(trainer.train().global_step, 1)
+
+    def test_native_worker_and_precision_overrides(self):
+        _, _, args = parse_args(["--use-cpu", "--bf16", "--dataloader-num-workers", "1",
+                                "--dataloader-persistent-workers", "false", "--dataloader-pin-memory", "false"])
+        self.assertTrue(args.bf16)
+        self.assertFalse(args.fp16)
+        self.assertFalse(args.dataloader_persistent_workers)
+        self.assertFalse(args.dataloader_pin_memory)
+        self.assertEqual(args.device.type, "cpu")
+
+    def test_custom_arguments_and_parent_precision_validation(self):
+        cases = [(["--init-model", "checkpoint", "--random-backbone"], "mutually exclusive"),
+                 (["--class-weights", "0", "1"], "positive weights"),
+                 (["--image-size", "0"], "image-size"),
+                 (["--hflip-prob", "1.1"], "hflip-prob"),
+                 (["--fp16", "--bf16"], "fp16.*bf16")]
+        for flags, message in cases:
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, message):
+                parse_args(["--use-cpu", *flags])
+
+    def test_help_groups_model_data_and_native_training_options(self):
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as error:
+            parse_args(["--help"])
+        self.assertEqual(error.exception.code, 0)
+        for text in ("Model arguments:", "Data arguments:", "Training arguments:", "--per_device_train_batch_size",
+                     "--eval_strategy", "--backbone", "--image-size"):
+            self.assertIn(text, output.getvalue())
+
+    def test_dinov3_trainer_best_checkpoint_uses_native_parameter_keys(self):
+        model = SceneChangeForSemanticSegmentation(SceneChangeConfig(
+            backbone_config=DINOv3ViTConfig(hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                                            num_attention_heads=4, patch_size=16, image_size=32),
+            freeze_backbone=False, classifier_relu=False, dropout=0,
+        ))
+        samples = [{"pixel_values": torch.rand(3, 32, 32), "pixel_values_pair": torch.rand(3, 32, 32),
+                    "labels": torch.randint(0, 2, (32, 32))} for _ in range(2)]
+        with tempfile.TemporaryDirectory() as directory:
+            args = TrainingArguments(output_dir=directory, use_cpu=True, max_steps=2,
+                                     per_device_train_batch_size=1, per_device_eval_batch_size=1,
+                                     eval_strategy="steps", eval_steps=1, save_strategy="steps", save_steps=1,
+                                     load_best_model_at_end=True, metric_for_best_model="f1_score",
+                                     greater_is_better=True, report_to=[], disable_tqdm=True)
+            trainer = SceneChangeTrainer(model=model, args=args, train_dataset=samples, eval_dataset=samples)
+            trainer.train()
+            checkpoint = Path(trainer.state.best_model_checkpoint)
+            with safe_open(checkpoint / "model.safetensors", framework="pt") as weights:
+                self.assertEqual(set(weights.keys()), set(model.state_dict()))
+                for name, value in model.state_dict().items():
+                    torch.testing.assert_close(value.cpu(), weights.get_tensor(name), rtol=0, atol=0)
 
     def test_subclass_train_evaluate_and_predict(self):
         self.assertTrue(issubclass(SceneChangeTrainer, Trainer))
@@ -142,13 +314,13 @@ class TrainingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "non-finite"):
                 trainer.compute_loss(model, batch)
 
-    def test_reloaded_processor_keeps_settings_with_new_crop(self):
+    def test_reloaded_processor_keeps_settings_with_new_input_size(self):
         with tempfile.TemporaryDirectory() as directory:
             tiny_model().save_pretrained(directory)
             SceneChangeProcessor(do_normalize=True, mask_value_map={0: 0, 255: 1}).save_pretrained(directory)
             args = parse_args(["--init-model", directory, "--image-size", "28"])
-            _, processor = make_model_and_processor(args)
-            self.assertEqual(processor.size, {"height": 28, "width": 28})
+            _, processor = make_model_and_processor(*args)
+            self.assertEqual(processor.size, {"longest_edge": 28})
             self.assertTrue(processor.do_normalize)
             self.assertEqual(processor.mask_value_map, {0: 0, 255: 1})
 
@@ -168,7 +340,7 @@ class TrainingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root, output = Path(directory) / "data", Path(directory) / "output"
             for split, name in (("train", "001_1_00_0.png"), ("train", "013_1_00_0.png"),
-                                ("test", "000_1_00_0.png")):
+                                ("test", "000_1_00_0.png"), ("test", "002_1_00_0.png")):
                 for folder in ("t0", "t1", "mask"):
                     target = root / split / folder
                     target.mkdir(parents=True, exist_ok=True)
@@ -176,15 +348,34 @@ class TrainingTests(unittest.TestCase):
                     array = np.zeros(shape, dtype=np.uint8)
                     array[7:21, 7:21] = 255
                     Image.fromarray(array).save(target / name)
-            argv = ["--random-backbone", "--device", "cpu", "--batch-size", "1",
-                    "--data-root", str(root), "--output-dir", str(output)]
-            with patch("segment.training.config.resolve_local_backbone", side_effect=AssertionError("No download")):
+                argv = ["--random-backbone", "--use-cpu", "--per-device-train-batch-size", "1",
+                    "--per-device-eval-batch-size", "1", "--data-root", str(root), "--output-dir", str(output),
+                    "--evaluate-test", "--dataloader-num-workers", "1", "--dataloader-persistent-workers",
+                    "--dataloader-pin-memory", "false", "--eval-strategy", "epoch", "--save-strategy", "epoch",
+                    "--num-train-epochs", "1", "--optim", "adamw_torch", "--report-to", "none"]
+            original_evaluate = SceneChangeTrainer.evaluate
+
+            def checked_evaluate(trainer, eval_dataset=None, **kwargs):
+                if kwargs.get("metric_key_prefix") == "test":
+                    loader = trainer.get_eval_dataloader(eval_dataset)
+                    self.assertEqual(len(loader.dataset), 2, "Test evaluation reused the validation loader")
+                return original_evaluate(trainer, eval_dataset, **kwargs)
+
+            with patch("segment.training.config.resolve_local_backbone", side_effect=AssertionError("No download")), \
+                    patch.object(SceneChangeTrainer, "evaluate", autospec=True, side_effect=checked_evaluate):
                 result = main([*argv, "--max-steps", "1"])
                 self.assertTrue(np.isfinite(result["validation"]["eval_loss"]))
+                self.assertTrue(np.isfinite(result["test"]["test_f1_score"]))
                 for name in ("model.safetensors", "preprocessor_config.json", "trainer_state.json",
-                             "train_results.json", "eval_results.json", "checkpoint-1/optimizer.pt"):
+                             "train_results.json", "eval_results.json", "test_results.json", "run_config.json",
+                             "checkpoint-1/optimizer.pt"):
                     self.assertTrue((output / name).is_file(), name)
                 self.assertEqual(json.loads((output / "trainer_state.json").read_text())["global_step"], 1)
+                manifest = json.loads((output / "run_config.json").read_text())
+                self.assertEqual(set(manifest["arguments"]), {"model", "data", "training"})
+                self.assertTrue(manifest["arguments"]["model"]["random_backbone"])
+                self.assertTrue(manifest["arguments"]["data"]["evaluate_test"])
+                self.assertEqual(manifest["arguments"]["training"]["per_device_train_batch_size"], 1)
                 # Resume is self-contained: it must not reload the original foundation model.
                 resume_argv = [arg for arg in argv if arg != "--random-backbone"]
                 main([*resume_argv, "--max-steps", "2", "--resume-from-checkpoint", str(output / "checkpoint-1")])

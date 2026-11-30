@@ -17,6 +17,7 @@ from PIL import Image
 import torch
 
 from apps.pscd_viewer.server import Viewer, make_server
+from segment.data import ProcessedDataset
 
 
 def decode(url):
@@ -43,8 +44,8 @@ class PSCDViewerTests(unittest.TestCase):
 
     def test_rgb_matches_actual_processor_output(self):
         result = self.viewer.sample(index=3)
-        tensor_sample = self.viewer.dataset("cropped", "test", 1, "t0")[3]
-        for key, tensor_key in (("before", "pixel_values"), ("after", "pixel_values_pair")):
+        tensor_sample = ProcessedDataset(self.viewer.dataset("cropped", 1, "t0"))[3]
+        for key, tensor_key in (("reference", "pixel_values"), ("query", "pixel_values_pair")):
             expected = tensor_sample[tensor_key].permute(1, 2, 0).mul(255).round().to(torch.uint8).numpy()
             np.testing.assert_array_equal(decode(result["images"][key]), expected)
         labels = decode(result["images"]["label"])
@@ -61,7 +62,7 @@ class PSCDViewerTests(unittest.TestCase):
         self.assertEqual(result["processed_size"], [1022, 224])
         self.assertEqual(result["total"], 1)
         self.assertIsNone(result["crop_before"])
-        self.assertEqual(decode(result["images"]["before"]).shape, (224, 1022, 3))
+        self.assertEqual(decode(result["images"]["query"]).shape, (224, 1022, 3))
 
     def test_shifted_label_and_mask_source_overlay(self):
         result = self.viewer.sample(variant="diff", distance="-1")
@@ -71,14 +72,14 @@ class PSCDViewerTests(unittest.TestCase):
         self.assertTrue(np.all(label[:, -57:] == 0))
         alternate = self.viewer.sample(mask="t1")
         foreground = decode(alternate["images"]["label"])[..., 0] > 0
-        after = decode(alternate["images"]["after"])
+        after = decode(alternate["images"]["query"])
         overlay = decode(alternate["images"]["overlay"])
         np.testing.assert_array_equal(overlay[~foreground], after[~foreground])
         expected = np.rint(after[foreground] * .55 + np.array([255, 75, 110]) * .45).astype(np.uint8)
         np.testing.assert_array_equal(overlay[foreground], expected)
 
     def test_invalid_parameters_and_bounds(self):
-        for params in ({"variant": "invalid"}, {"split": "invalid"},
+        for params in ({"variant": "invalid"},
                        {"distance": "4"}, {"distance": "bad"},
                        {"variant": "diff", "mask": "t1"}):
             with self.assertRaises(ValueError):
@@ -115,7 +116,7 @@ class PSCDViewerTests(unittest.TestCase):
         self.assertEqual(decode(sample["images"]["label"]).shape, (224, 224, 3))
         for path, status in (("/../../segment/LICENSE", 404), ("/image/../../secret", 404),
                              ("/api/sample?index=-1", 400), ("/api/info?root=/etc", 400),
-                             ("/api/info?split=test&split=train", 400)):
+                             ("/api/info?split=test", 400)):
             with self.assertRaises(HTTPError) as caught:
                 urlopen(base + path)
             self.assertEqual(caught.exception.code, status)

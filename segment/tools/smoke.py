@@ -4,26 +4,25 @@ import torch
 from transformers import Dinov2Config, set_seed
 
 from ..models.scene_change import SceneChangeConfig, SceneChangeForSemanticSegmentation, SceneChangeProcessor
-from ..training.config import make_model_and_processor, parse_args
-from ..training.runner import resolve_device
+from ..training.config import DataArguments, ModelArguments, TrainingArguments, make_model_and_processor, parse_args
 
 
-def run_smoke(args):
-    set_seed(args.seed)
+def run_smoke(model_args: ModelArguments, data_args: DataArguments, training_args: TrainingArguments):
+    set_seed(training_args.seed)
     torch.set_num_threads(min(torch.get_num_threads(), 4))
-    device = resolve_device(args.device)
-    if args.init_model or args.resume_from_checkpoint:
-        model, processor = make_model_and_processor(args)
+    device = training_args.device
+    if model_args.init_model or training_args.resume_from_checkpoint:
+        model, processor = make_model_and_processor(model_args, data_args, training_args)
     else:
         backbone = (Dinov2Config(hidden_size=64, num_hidden_layers=2,
                                  num_attention_heads=4, image_size=56)
-                    if args.smoke_model_size == "tiny" else SceneChangeConfig().backbone_config)
+                    if model_args.smoke_model_size == "tiny" else SceneChangeConfig().backbone_config)
         model = SceneChangeForSemanticSegmentation(SceneChangeConfig(
             backbone_config=backbone, classifier_relu=False, dropout=0,
         ))
         processor = SceneChangeProcessor(patch_size=backbone.patch_size)
 
-    image_size = args.image_size if args.image_size is not None else 56
+    image_size = data_args.image_size if data_args.image_size is not None else 56
     patch = model.config.backbone_config.patch_size
     if image_size < patch or image_size % patch:
         raise ValueError(f"image-size must be a positive multiple of patch size {patch}")
@@ -46,4 +45,4 @@ def run_smoke(args):
 
 
 if __name__ == "__main__":
-    run_smoke(parse_args())
+    run_smoke(*parse_args())

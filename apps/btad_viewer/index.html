@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BTAD · Dataset Studio</title>
+  <link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script>
+</head>
+<body>
+  <header><div class="brand"><span class="logo">◈</span><div>DATASET STUDIO<small>BTAD · Reference / Query</small></div></div><span class="badge">LOCAL · READ ONLY</span></header>
+  <main>
+    <section class="intro"><div><p class="eyebrow">ANOMALY PAIR INSPECTOR</p><h1>Reference · Query · Label</h1><p class="muted">浏览异常测试图及其真实 mask。参考图来自同类别 train/ok。</p></div><span id="status" role="status">准备加载</span></section>
+    <section class="controls" aria-label="数据集设置">
+      <input id="mode" type="hidden" value="test">
+      <label>类别<select id="category"><option value="all">全部类别</option></select></label>
+      <input id="query_type" type="hidden" value="bad">
+      <label>配对 seed<input id="reference_seed" type="number" min="0" max="2147483647" step="1" value="0"></label>
+      <label>显示空间<select id="view"><option value="raw">Raw · 原始坐标</option><option value="processed">Processed · 模型输入坐标</option></select></label>
+    </section>
+    <section class="stats"><div><span>样本总数</span><strong id="total">—</strong></div><div><span>当前类别 / 状态</span><strong id="kind">—</strong></div><div><span>源尺寸 W × H</span><strong id="size">—</strong></div><div><span>异常像素占比</span><strong id="ratio">—</strong></div></section>
+    <section class="sample-head"><div><p class="eyebrow">SAMPLE <span id="position">—</span></p><h2 id="filename">等待加载</h2><p id="detail" class="muted">—</p></div><div class="toggles"><label><input id="overlay" type="checkbox"> Mask 叠加到 Query</label><label><input id="pixelated" type="checkbox"> 像素显示</label></div></section>
+    <p id="error" class="error" role="alert" hidden></p>
+    <section id="triptych" class="triptych" aria-busy="true" hidden>
+      <article class="card"><div class="card-top"><h3><span>01</span> Reference</h3><a id="download-reference">↓ 预览 PNG</a></div><div class="image-stage"><img id="reference" alt="同类别训练正常参考图"></div><p id="reference-file" class="path">—</p></article>
+      <article class="card"><div class="card-top"><h3><span>02</span> Query</h3><a id="download-query">↓ 预览 PNG</a></div><div class="image-stage"><img id="query" alt="含异常的变化图，支持可选 mask 叠加"></div><p id="query-file" class="path">—</p></article>
+      <article class="card"><div class="card-top"><h3><span>03</span> Label</h3><a id="download-label">↓ 预览 PNG</a></div><div class="image-stage"><img id="label" alt="白色为变化（异常）区域，黑色为正常"><div id="hidden-label" class="placeholder" hidden><strong>标签未公开</strong><p>未知不等于正常<br>不生成全零 mask</p></div></div><p id="mask-file" class="path">—</p></article>
+    </section>
+    <section class="navigation"><button id="prev-category">↞ 上一类别</button><button id="prev">← 上一样本</button><form id="jump"><label>索引 <input id="index" type="number" min="0" value="0" required></label><button>跳转</button></form><button id="next">下一样本 →</button><button id="next-category">下一类别 ↠</button></section>
+    <input id="scrubber" type="range" min="0" max="0" value="0" aria-label="样本位置">
+    <section class="note"><strong>配对与标签协议</strong><p>Reference 从同类别 train/ok 确定性选择，不是真实无缺陷孪生图。Label 坐标属于 Query；正常外观、位置和曝光差异不应直接当作异常。</p><p id="protocol">—</p><p id="root" class="path">—</p></section>
+    <footer><span>← / → 翻页 · A / D 切换类别</span><span>异常测试样本 · 随机增强关闭</span></footer>
+  </main>
+</body>
+</html>

@@ -47,6 +47,48 @@ class SegmentationMetrics:
         return metrics
 
 
+class ReferenceChangeMetrics(SegmentationMetrics):
+    """Reference image-macro P/R/accuracy/F1, plus the existing pixel-micro metrics.
+
+    Matches Robust-Scene-Change-Detection evaluation.py (epsilon=1e-8).
+    Ignore/padding pixels are excluded; all-ignored images are not averaged.
+    """
+
+    def __init__(self, ignore_index=255):
+        super().__init__(2, ignore_index)
+        self.metric_sum = np.zeros(4, dtype=np.float64)
+        self.image_count = 0
+
+    def __call__(self, prediction, compute_result=False):
+        masks, labels = prediction.predictions, prediction.label_ids
+        masks = masks.detach().cpu().numpy() if isinstance(masks, torch.Tensor) else np.asarray(masks)
+        labels = labels.detach().cpu().numpy() if isinstance(labels, torch.Tensor) else np.asarray(labels)
+        if masks.shape != labels.shape or labels.ndim != 3:
+            raise ValueError("Reference metrics require equal B,H,W prediction and label masks")
+        for predicted, target in zip(masks, labels):
+            valid = (target != self.ignore_index) & ((target == 0) | (target == 1))
+            if not valid.any():
+                continue
+            predicted, target = predicted[valid].astype(bool), target[valid].astype(bool)
+            tp = np.count_nonzero(predicted & target)
+            fp = np.count_nonzero(predicted & ~target)
+            fn = np.count_nonzero(~predicted & target)
+            tn = np.count_nonzero(~predicted & ~target)
+            precision = tp / (tp + fp + 1e-8)
+            recall = tp / (tp + fn + 1e-8)
+            accuracy = (tp + tn) / (tp + fp + fn + tn)
+            f1 = 2 * recall * precision / (precision + recall + 1e-8)
+            self.metric_sum += (precision, recall, accuracy, f1)
+            self.image_count += 1
+        metrics = super().__call__(prediction, compute_result=compute_result)
+        if compute_result:
+            values = self.metric_sum / max(self.image_count, 1)
+            metrics.update(zip(("precision", "recall", "accuracy", "f1_score"), map(float, values)))
+            self.metric_sum.fill(0)
+            self.image_count = 0
+        return metrics
+
+
 class SceneChangeTrainer(Trainer):
     """Use HF optimization/checkpoints/AMP with the model's paired-image loss.
 
@@ -59,9 +101,9 @@ class SceneChangeTrainer(Trainer):
         args.label_names = ["labels"]
         args.remove_unused_columns = False  # Preserve both image inputs, also under PEFT.
         args.batch_eval_metrics = True
-        kwargs.setdefault("compute_metrics", SegmentationMetrics(
-            model.config.num_labels, model.config.loss_ignore_index,
-        ))
+        metrics = (ReferenceChangeMetrics(model.config.loss_ignore_index) if model.config.num_labels == 2
+                   else SegmentationMetrics(model.config.num_labels, model.config.loss_ignore_index))
+        kwargs.setdefault("compute_metrics", metrics)
         kwargs.setdefault("preprocess_logits_for_metrics", prediction_masks)
         super().__init__(model=model, args=args, **kwargs)
 

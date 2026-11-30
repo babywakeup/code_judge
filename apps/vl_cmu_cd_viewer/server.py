@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image
 import torch
 
-from segment.data import DiffViewVLCMUCD, VLCMUCD
+from segment.data import ProcessedDataset, DiffViewVLCMUCD, VLCMUCD
 
 STATIC = Path(__file__).parent / "static"
 DEFAULT_ROOT = Path(__file__).resolve().parents[2] / "data_" / "VL-CMU-CD2"
@@ -33,14 +33,12 @@ class Viewer:
     def __init__(self, root=DEFAULT_ROOT):
         self.root = Path(root).expanduser().resolve()
         self.lock = Lock()
-        self.root = self.dataset("paired", "test", 1).root
+        self.root = self.dataset("paired", 1).root
 
     @staticmethod
-    def options(variant="paired", split="test", distance="1"):
+    def options(variant="paired", distance="1"):
         if variant not in {"paired", "diff"}:
             raise ValueError("variant must be paired or diff")
-        if split not in {"train", "val", "test"}:
-            raise ValueError("split must be train, val or test")
         try:
             distance = int(distance)
         except (TypeError, ValueError) as exc:
@@ -49,23 +47,22 @@ class Viewer:
             raise ValueError("distance must be between -3 and 3")
         if variant == "diff" and distance == 0:
             raise ValueError("Diff view requires a non-zero distance")
-        return variant, split, distance
+        return variant, distance
 
     @lru_cache(maxsize=12)
-    def dataset(self, variant, split, distance):
+    def dataset(self, variant, distance):
         cls = DiffViewVLCMUCD if variant == "diff" else VLCMUCD
         options = {"adjacent_distance": distance} if variant == "diff" else {}
-        return cls(self.root, mode=split, **options)
+        return cls(self.root, **options)
 
     def info(self, **params):
         options = self.options(**params)
         dataset = self.dataset(*options)
         groups = dataset.group_ids
         group_starts = [i for i, group in enumerate(groups) if i == 0 or group != groups[i - 1]]
-        return dict(root=str(dataset.root), variant=options[0], split=options[1],
+        return dict(root=str(dataset.root), variant=options[0],
                     total=len(dataset), originals=len(group_starts),
-                    group_starts=group_starts, distance=options[2],
-                    stride=4 if options[1] in {"train", "val"} else 1)
+                    group_starts=group_starts, distance=options[1])
 
     def sample(self, index="0", **params):
         options = self.options(**params)
@@ -77,47 +74,45 @@ class Viewer:
             return self._sample(index, *options)
 
     @lru_cache(maxsize=8)
-    def _sample(self, index, variant, split, distance):
-        dataset = self.dataset(variant, split, distance)
+    def _sample(self, index, variant, distance):
+        dataset = self.dataset(variant, distance)
         if not 0 <= index < len(dataset):
             raise IndexError("Sample index out of range")
 
         before_name, after_name, _ = dataset._records[index]
-        with Image.open(dataset.split_root / "t0" / before_name) as image:
+        with Image.open(dataset._source_by_name[before_name] / "t0" / before_name) as image:
             original_size = list(image.size)
         with torch.no_grad():
-            sample = dataset[index]
-        before, after = (
+            sample = ProcessedDataset(dataset)[index]
+        reference, query = (
             sample[key].permute(1, 2, 0).mul(255).round().clamp(0, 255).to(torch.uint8).numpy()
             for key in ("pixel_values", "pixel_values_pair")
         )
         labels = sample["labels"].numpy()
         foreground = labels == 1
         label_rgb = np.repeat((foreground.astype(np.uint8) * 255)[..., None], 3, axis=-1)
-        overlay = before.copy()
+        overlay = query.copy()
         overlay[foreground] = np.rint(
-            before[foreground] * 0.55 + np.array([255, 75, 110]) * 0.45
+            query[foreground] * 0.55 + np.array([255, 75, 110]) * 0.45
         ).astype(np.uint8)
         height, width = labels.shape
         return dict(
             index=index,
             total=len(dataset),
             filename=dataset.filenames[index],
-            before_file=before_name,
-            after_file=after_name,
+            reference_file=after_name,
+            query_file=before_name,
             group=dataset.group_ids[index],
             sequences=dataset.seq_ids[index],
             angle=dataset.angles[index],
             variant=variant,
-            split=split,
             distance=distance,
-            stride=4 if split in {"train", "val"} else 1,
             original_size=original_size,
             processed_size=[width, height],
             changed_pixels=int(foreground.sum()),
             pixels=int(labels.size),
             changed_ratio=float(foreground.mean()),
-            images=dict(before=png_url(before), after=png_url(after),
+            images=dict(reference=png_url(reference), query=png_url(query),
                         label=png_url(label_rgb), overlay=png_url(overlay)),
         )
 
@@ -129,7 +124,7 @@ def make_server(viewer, host="127.0.0.1", port=7878):
             try:
                 if url.path in {"/api/info", "/api/sample"}:
                     query = parse_qs(url.query, keep_blank_values=True)
-                    allowed = {"variant", "split", "distance"}
+                    allowed = {"variant", "distance"}
                     if url.path == "/api/sample":
                         allowed.add("index")
                     if set(query) - allowed or any(len(values) != 1 for values in query.values()):

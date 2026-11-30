@@ -148,6 +148,12 @@ class SceneChangePreTrainedModel(PreTrainedModel):
         )
         return result
 
+    def save_pretrained(self, *args, **kwargs):
+        # Trainer's best-model/resume loaders use raw state_dict keys, not HF
+        # conversion maps. Keep DINOv3 backbone.model.layer.* in task snapshots.
+        kwargs.setdefault("save_original_format", False)
+        return super().save_pretrained(*args, **kwargs)
+
 
 class SceneChangeForSemanticSegmentation(SceneChangePreTrainedModel):
     """Shared DINOv2/DINOv3 features, paired interactions and a pixel-change head."""

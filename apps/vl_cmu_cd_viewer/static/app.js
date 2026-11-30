@@ -4,7 +4,7 @@ const state = { index: 0, info: null, sample: null, controller: null, generation
 
 function query(index) {
   const params = new URLSearchParams();
-  for (const key of ["variant", "split", "distance"]) params.set(key, $(key).value);
+  for (const key of ["variant", "distance"]) params.set(key, $(key).value);
   if (index !== undefined) params.set("index", index);
   return params;
 }
@@ -37,8 +37,8 @@ function buttons() {
 function renderImages() {
   if (!state.sample) return;
   const images = state.sample.images;
-  for (const key of ["before", "after", "label"]) {
-    $(key).src = $("overlay").checked && key === "before" ? images.overlay : images[key];
+  for (const key of ["reference", "query", "label"]) {
+    $(key).src = $("overlay").checked && key === "query" ? images.overlay : images[key];
     $("download-" + key).href = images[key];
     $("download-" + key).download = state.sample.filename.replace(/\.png$/, "." + key + ".png");
   }
@@ -50,10 +50,10 @@ function render(sample) {
   $("position").textContent = `${sample.index + 1} / ${sample.total}`;
   $("size").textContent = sample.processed_size.join(" × ");
   $("ratio").textContent = (sample.changed_ratio * 100).toFixed(2) + "%";
-  $("detail").textContent = `Group ${sample.group} · sequence ${sample.sequences} · angle ${sample.angle}° · ${sample.before_file} → ${sample.after_file} · ${sample.changed_pixels.toLocaleString()} / ${sample.pixels.toLocaleString()} 变化像素`;
+  $("detail").textContent = `Group ${sample.group} · sequence ${sample.sequences} · angle ${sample.angle}° · Reference ${sample.reference_file} · Query ${sample.query_file} · ${sample.changed_pixels.toLocaleString()} / ${sample.pixels.toLocaleString()} 变化像素`;
   $("index").value = $("scrubber").value = sample.index;
-  const distance = sample.variant === "diff" ? `；索引偏移 ${sample.distance * sample.stride}（${sample.distance} 个序列步长）` : "";
-  $("protocol").textContent = `原图 ${sample.original_size.join("×")} → processor 中心裁剪至 ${sample.processed_size.join("×")}；RGB 为模型实际输入 [0,1] 还原显示，Label 按 mask > 0 二值化。${sample.variant === "diff" ? `Diff view 保留同 group、同角度的 t0/t1 配对，标签取 t0${distance}。` : "同名 t0/t1 配对，标签坐标与 Before 对齐。"}`;
+  const distance = sample.variant === "diff" ? `；同组同视角内偏移 ${sample.distance} 个序列位置` : "";
+  $("protocol").textContent = `原图 ${sample.original_size.join("×")} → 按 patch 对齐至 ${sample.processed_size.join("×")}；RGB 为模型实际输入 [0,1] 还原显示，Label 按 mask > 0 二值化。${sample.variant === "diff" ? `Diff view 保留同 group、同角度的 t0/t1 配对，标签取 t0${distance}。` : "同名 t0/t1 配对，标签坐标与 Query 对齐。"}`;
   renderImages();
   buttons();
 }
@@ -105,7 +105,7 @@ function moveGroup(delta) {
     load();
   }
 }
-for (const key of ["variant", "split", "distance"]) $(key).addEventListener("change", () => {
+for (const key of ["variant", "distance"]) $(key).addEventListener("change", () => {
   state.info = null;
   load(true);
 });

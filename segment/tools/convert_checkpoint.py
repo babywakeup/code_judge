@@ -167,10 +167,15 @@ def convert_checkpoint(checkpoint_path, output_dir, *, backbone_source=None,
     optimizer_options = checkpoint["args"].get("optimizer", {})
     if optimizer_options.get("loss-weight"):
         model.config.class_weights = [0.025, 0.975]
-    processor = SceneChangeImageProcessor(
-        size={"height": config.output_size[0], "width": config.output_size[1]},
-        patch_size=config.backbone_config.patch_size,
-    )
+    longest_edge = max(config.output_size)
+    if (Path(source) / "preprocessor_config.json").is_file():
+        processor = SceneChangeImageProcessor.from_backbone_pretrained(
+            str(source), input_size=longest_edge,
+        )
+    else:
+        processor = SceneChangeImageProcessor(
+            input_size=longest_edge, patch_size=config.backbone_config.patch_size,
+        )
     output_dir = Path(output_dir)
     model.save_pretrained(output_dir, safe_serialization=True)
     processor.save_pretrained(output_dir)
