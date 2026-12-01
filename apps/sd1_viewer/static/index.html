@@ -6,6 +6,16 @@
 <main>
 <aside class="library">
   <div class="section-title">数据目录 <span id="total"></span></div>
+  <details id="configPanel" hidden>
+    <summary>配置路径</summary>
+    <form id="configForm">
+      <label>数据集目录<input id="datasetPath" type="text" placeholder="/path/to/SD-1" required></label>
+      <label>Checkpoint 目录<input id="checkpointPath" type="text" placeholder="outputs/…/checkpoint-5800"></label>
+      <label>模板图<input id="templatePath" type="text" placeholder="/path/to/template.jpg"></label>
+      <button id="applyConfig" type="submit">加载配置</button>
+      <div id="configStatus" role="status"></div>
+    </form>
+  </details>
   <label>搜索文件名<input id="search" type="search" placeholder="输入文件名或路径…"></label>
   <div class="filters"><label>目录<select id="group"><option value="">全部目录</option></select></label><label>配对状态<select id="status"><option value="">全部状态</option><option value="paired">图片 + 标注</option><option value="image_only">缺少标注</option><option value="annotation_only">缺少图片</option><option value="invalid">标注异常</option></select></label></div>
   <label>缺陷类别<select id="label"><option value="">全部类别</option></select></label>
@@ -15,7 +25,13 @@
 <section class="workspace">
   <div class="image-heading"><div id="filename">选择图片</div><span id="dimensions"></span></div>
   <div class="toolbar"><button id="prev">← 上一张</button><button id="next">下一张 →</button><span class="divider"></span><button id="fit">适应 F</button><button id="actual">100%</button><button id="zoomOut" aria-label="缩小">−</button><span id="zoom">—</span><button id="zoomIn" aria-label="放大">+</button><label class="check"><input id="boxes" type="checkbox" checked>标注框</label><label class="check"><input id="names" type="checkbox" checked>类别名</label></div>
-  <div id="stage"><canvas id="canvas" aria-label="原图与标注，滚轮缩放，拖动平移"></canvas><div id="empty">正在加载…</div></div>
+  <div class="toolbar" id="predictionToolbar" hidden>
+    <button id="predict" disabled>运行推理</button>
+    <label class="check"><input id="showPrediction" type="checkbox" checked disabled>预测叠层</label>
+    <span id="predictionTemplate"></span>
+    <span id="predictionStatus" role="status"></span>
+  </div>
+  <div id="stage"><canvas id="canvas" aria-label="原图、标注与预测，滚轮缩放，拖动平移"></canvas><div id="empty">正在加载…</div></div>
   <footer><span id="pointer">滚轮缩放 · 拖动平移 · 点击标注查看局部</span><span>← → 切图 · F 适应 · B 显隐标注</span></footer>
 </section>
 <aside class="inspector">

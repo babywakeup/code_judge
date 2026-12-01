@@ -8,10 +8,11 @@ PSCD 和 VL-CMU-CD 的 `get_raw_sample()` 按时间顺序返回 `(t0, t1, labels
 ## 原尺寸与指定尺寸
 
 `TargetSizeDataset` 每个实例接受一个 `size=(H, W)`，长度与原始数据一致。
-每次取样先按 Query 的宽高比缩放到能覆盖目标窗口的最小尺寸，再乘以从
-`scale_range` 均匀抽取的倍率（默认 `(1.0, 1.25)`），最后随机选择一个
-`H × W` 的窗口。Reference、Query 和 Label 共用该窗口，RGB 使用双线性插值，
-Label 使用最近邻采样。窗口可能不包含前景，标签会如实返回裁剪结果。
+每次取样用 torchvision 的 `RandomResizedCrop.get_params` 在原图上选取一个窗口，
+再用 `resized_crop` 将 Reference、Query 和 Label 的同一窗口缩放至 `H × W`。
+`scale` 控制裁剪面积占原图的比例（默认 `(0.5, 1.0)`），`ratio` 控制窗口宽高比
+（默认 `(0.8, 1.25)`）。RGB 使用双线性插值，Label 使用最近邻插值。窗口可能只包含背景。
+采样不到满足范围的窗口时，torchvision 会回退到中心裁剪。PSCD 全景图使用默认范围时会触发这个回退。
 随机缩放和裁剪使用当前进程的 PyTorch 随机状态，可由 Trainer 统一设种子，
 多进程加载时沿用 DataLoader 为各 worker 初始化的随机状态。
 `ProcessedDataset` 调用 processor，返回 `pixel_values`（Reference）、
@@ -25,7 +26,7 @@ raw = SD1()
 processor = SceneChangeProcessor()
 source = ProcessedDataset(raw, processor=processor)
 target = ProcessedDataset(
-    TargetSizeDataset(raw, size=(448, 672), scale_range=(1.0, 1.25)),
+    TargetSizeDataset(raw, size=(448, 672), scale=(0.5, 1.0)),
     processor=processor,
 )
 ```
@@ -267,16 +268,42 @@ sample = dataset[0]  # reference、query、labels
 `SD1` 默认读取 `data_/SD1`。Reference 来自 `good/`，Query 来自 `bad/`。
 每张异常图需要同名 LabelMe JSON，例如 `bad/a.jpg` 对应 `bad/a.json`。
 LabelMe 的多边形在 Query 尺寸下合并为二值 mask，再与 Query 同步预处理。
+Reference、Query 和 Label 默认保留顶部 `[0, 1891)` 行，沿用项目的 SD1 有效区域配置。
+`valid_height` 可指定其他截止高度，传入 `None` 时读取全高。
 
 参考图和异常图各自按 `reference_seed` 打乱，数量较少的一侧循环使用。
-当前本地数据共 12 组配对。
+`SD1()` 构建完整配对。调用 `train_val_split()` 按配对索引划分并返回两个
+`Subset`，可用 `val_fraction` 指定验证比例。
+划分使用独立的 `seed`（默认 42），同一份数据、比例和 seed 会得到相同的索引。
+原始异常图可能被多个配对复用，因此同一原图可能出现在两个子集中。
 
 ```python
 from segment.data import SD1
 
-dataset = SD1(reference_seed=0)
-sample = dataset[0]  # reference、query、labels
+dataset = SD1()
+train_dataset, val_dataset = dataset.train_val_split(seed=42)
+sample = val_dataset[0]  # reference、query、labels
 ```
 
 运行 `python -m apps.sd1_labelme_viewer --no-browser` 浏览配对，详见
 [SD1 LabelMe 查看器说明](../../apps/sd1_labelme_viewer/README.md)。
+
+### VisA
+
+`VisA` 默认读取 `data_/VisA_20220922`。Reference 来自同类的 `Data/Images/Normal`，
+Query 来自 `Data/Images/Anomaly`。Query 与 `Data/Masks/Anomaly/<id>.png`
+按文件名主干匹配，所有非零标签值统一为前景 255。
+
+每个类别先按 `reference_seed` 打乱两侧，再循环使用较短的一侧，生成
+`max(正常图数, 异常图数)` 条配对。本地 VisA 共 12 个类别、9,621 条配对。
+
+```python
+from segment.data import ProcessedDataset, VisA
+
+raw = VisA(categories=["pcb1"])
+sample = raw[0]  # reference、query、labels
+inputs = ProcessedDataset(raw)[0]  # pixel_values、pixel_values_pair、labels
+```
+
+浏览样本请运行 `python -m apps.visa_viewer --no-browser`，详见
+[VisA 查看器说明](../../apps/visa_viewer/README.md)。

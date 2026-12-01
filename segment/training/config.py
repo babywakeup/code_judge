@@ -1,15 +1,18 @@
 """Typed model/data/training arguments and explicit component construction."""
 
 from dataclasses import dataclass, field
+from fractions import Fraction
 
+from torch.utils.data import ConcatDataset, Subset
 from transformers import Dinov2Config, HfArgumentParser, TrainingArguments as HFTrainingArguments
 
-from ..data import CroppedPSCD, VLCMUCD
+from ..data import BTAD, MVTec, PSCD, SD1, VLCMUCD, ProcessedDataset, VisA
 from ..models.scene_change import SceneChangeConfig, SceneChangeForSemanticSegmentation, SceneChangeProcessor
 from ..models.assets import HF_CACHE_ROOT, resolve_local_backbone
 
 
 DEFAULT_BACKBONE = HF_CACHE_ROOT / "facebook/dinov2-small"
+DATASET_TYPES = {"vl-cmu-cd": VLCMUCD, "pscd": PSCD, "btad": BTAD, "mvtec": MVTec, "sd1": SD1, "visa": VisA}
 
 
 @dataclass
@@ -34,20 +37,41 @@ class ModelArguments:
 
 @dataclass
 class DataArguments:
-    """Dataset selection, synchronized geometry and evaluation splits."""
+    """Dataset selection and paired augmentations."""
 
     _argument_group_name = "Data arguments"
-    dataset: str = field(default="vl-cmu-cd", metadata={"choices": ("vl-cmu-cd", "pscd")})
-    data_root: str | None = field(default=None, metadata={"help": "Dataset root; omitted uses segment.data defaults"})
+    dataset: list[str] = field(default_factory=lambda: ["vl-cmu-cd"], metadata={"choices": tuple(DATASET_TYPES)})
+    data_root: str | None = field(default=None, metadata={"help": "Custom root for a single selected dataset"})
     image_size: int | None = field(default=None, metadata={"help": "Resize longest edge to this value, then align both sides to patch-size multiples"})
     hflip_prob: float = 0.0
-    evaluate_test: bool = field(default=False, metadata={"help": "Evaluate the held-out test split after training"})
+    vflip_prob: float = field(default=0.0, metadata={"help": "Probability of synchronized vertical flipping"})
+    color_jitter_prob: float = field(default=0.0, metadata={"help": "Probability of paired brightness and contrast jitter"})
+    color_jitter_brightness: float = field(default=0.1, metadata={
+        "help": "Maximum fractional brightness change",
+        "aliases": ["--brightness-jitter", "--brightness_jitter"],
+    })
+    color_jitter_contrast: float = field(default=0.1, metadata={
+        "help": "Maximum fractional contrast change",
+        "aliases": ["--contrast-jitter", "--contrast_jitter"],
+    })
+    gaussian_blur_prob: float = field(default=0.0, metadata={"help": "Probability of paired Gaussian blur"})
+    sd1_fraction: float = field(default=0.25, metadata={"help": "Strict lower bound on the SD1 sample fraction in mixed training"})
 
     def __post_init__(self):
-        if not 0 <= self.hflip_prob <= 1:
-            raise ValueError("hflip-prob must be in [0,1]")
+        if isinstance(self.dataset, str):
+            self.dataset = [self.dataset]
+        if not self.dataset or any(name not in DATASET_TYPES for name in self.dataset):
+            raise ValueError("Select at least one supported dataset")
+        if self.data_root is not None and len(self.dataset) != 1:
+            raise ValueError("data-root is available when training on one dataset")
+        for name in ("hflip_prob", "vflip_prob", "color_jitter_prob", "color_jitter_brightness",
+                     "color_jitter_contrast", "gaussian_blur_prob"):
+            if not 0 <= getattr(self, name) <= 1:
+                raise ValueError(f"{name.replace('_', '-')} must be in [0,1]")
         if self.image_size is not None and self.image_size < 1:
             raise ValueError("image-size must be positive")
+        if not 0 <= self.sd1_fraction < 1:
+            raise ValueError("sd1-fraction must be in [0, 1)")
 
 
 class TrainingArguments(HFTrainingArguments):
@@ -105,14 +129,42 @@ def make_backbone_processor(config):
     return SceneChangeProcessor(patch_size=config.backbone_config.patch_size)
 
 
-def get_dataset_type(data_args: DataArguments):
-    return {"vl-cmu-cd": VLCMUCD, "pscd": CroppedPSCD}[data_args.dataset]
+def make_datasets(data_args: DataArguments, processor, *, evaluate: bool = False):
+    train_augmentations = dict(
+        hflip_prob=data_args.hflip_prob,
+        vflip_prob=data_args.vflip_prob,
+        color_jitter_prob=data_args.color_jitter_prob,
+        color_jitter_brightness=data_args.color_jitter_brightness,
+        color_jitter_contrast=data_args.color_jitter_contrast,
+        gaussian_blur_prob=data_args.gaussian_blur_prob,
+    )
+    train_sources = []
+    sd1_val = None
+    for name in data_args.dataset:
+        source = DATASET_TYPES[name](data_args.data_root)
+        if name == "sd1":
+            source, sd1_val = source.train_val_split()
+        train_sources.append(ProcessedDataset(source, processor=processor, **train_augmentations))
 
+    eval_dataset = None
+    if evaluate:
+        if sd1_val is None:
+            _, sd1_val = DATASET_TYPES["sd1"]().train_val_split()
+        eval_dataset = ProcessedDataset(sd1_val, processor=processor)
 
-def make_datasets(data_args: DataArguments, processor):
-    dataset_type = get_dataset_type(data_args)
-    train_dataset = dataset_type(data_args.data_root, mode="train", processor=processor, hflip_prob=data_args.hflip_prob)
-    eval_dataset = dataset_type(data_args.data_root, mode="val", processor=processor)
-    if not len(train_dataset) or not len(eval_dataset):
-        raise ValueError("Train and validation datasets must both be nonempty")
+    if len(train_sources) > 1 and "sd1" in data_args.dataset:
+        index = data_args.dataset.index("sd1")
+        sd1_train = train_sources[index].dataset
+        pretrain_count = sum(len(source) for source in train_sources) - len(sd1_train)
+        fraction = Fraction(str(data_args.sd1_fraction))
+        # Add one full copy even if the threshold is already an exact multiple.
+        copies = pretrain_count * fraction.numerator // (
+            len(sd1_train) * (fraction.denominator - fraction.numerator)
+        ) + 1
+        processed_sd1 = ProcessedDataset(sd1_train.dataset, processor=processor, **train_augmentations)
+        train_sources[index] = Subset(processed_sd1, sd1_train.indices * copies)
+
+    train_dataset = ConcatDataset(train_sources) if len(train_sources) > 1 else train_sources[0]
+    print(f"Training on {len(train_dataset)} pairs from {len(train_sources)} sources; "
+          f"SD1 validation {len(eval_dataset) if eval_dataset is not None else 0} pairs", flush=True)
     return train_dataset, eval_dataset

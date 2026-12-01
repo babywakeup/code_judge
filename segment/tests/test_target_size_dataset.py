@@ -1,7 +1,11 @@
 """Random resize and crop preserve the paired image and label geometry."""
 
+from unittest.mock import patch
+
 import numpy as np
+from PIL import Image
 import torch
+from torchvision.transforms import RandomResizedCrop
 
 from segment.data import ProcessedDataset, TargetSizeDataset
 from segment.models.scene_change import SceneChangeProcessor
@@ -12,13 +16,12 @@ def test_random_resize_crop_keeps_pairs_and_labels_aligned():
     labels[:, 16:] = 255
     query = np.repeat(labels[..., None], 3, axis=2)
     raw = [{"reference": 255 - query, "query": query, "labels": labels}]
-    dataset = TargetSizeDataset(raw, size=(28, 28), scale_range=(1.0, 1.0))
+    dataset = TargetSizeDataset(raw, size=(28, 28), scale=(0.5, 0.5), ratio=(1, 1))
 
     processor = SceneChangeProcessor(mask_value_map={0: 0, 1: 1})
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
         first = dataset[0]
-        second = dataset[0]
         torch.manual_seed(0)
         processed = ProcessedDataset(dataset, processor=processor)[0]
 
@@ -33,7 +36,6 @@ def test_random_resize_crop_keeps_pairs_and_labels_aligned():
     assert set(np.unique(first["labels"])) <= {0, 255}
     np.testing.assert_array_equal(first["query"][..., 0] > 127, first["labels"] == 255)
     np.testing.assert_allclose(first["reference"].astype(int) + first["query"], 255, atol=1)
-    assert not np.array_equal(first["query"], second["query"])
     assert raw[0]["query"].shape == (16, 32, 3)
     assert set(processed) == {"pixel_values", "pixel_values_pair", "labels"}
     np.testing.assert_array_equal(processed["labels"], first["labels"] == 255)
@@ -56,13 +58,46 @@ def test_global_seed_controls_the_augmentation_sequence():
     assert not np.array_equal(sequence[0], sequence[1])
 
 
+def test_color_jitter_shares_parameters_without_changing_labels():
+    query = np.arange(28 * 28 * 3, dtype=np.int32).astype(np.uint8).reshape(28, 28, 3)
+    labels = (query[..., 0] > 127).astype(np.uint8) * 255
+    raw = [{"reference": query.copy(), "query": query, "labels": labels}]
+    original = ProcessedDataset(raw)[0]
+    dataset = ProcessedDataset(raw, color_jitter_prob=1.0, color_jitter_brightness=0.1, color_jitter_contrast=0.1)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        augmented = dataset[0]
+        torch.manual_seed(42)
+        repeated = dataset[0]
+
+    assert not torch.equal(augmented["pixel_values"], original["pixel_values"])
+    assert torch.equal(augmented["pixel_values"], augmented["pixel_values_pair"])
+    assert torch.equal(augmented["pixel_values"], repeated["pixel_values"])
+    assert torch.equal(augmented["labels"], original["labels"])
+    assert augmented["pixel_values"].shape == original["pixel_values"].shape
+
+
+def test_gaussian_blur_shares_sigma_and_preserves_labels():
+    labels = (np.indices((28, 28)).sum(axis=0) % 2).astype(np.uint8) * 255
+    query = np.repeat(labels[..., None], 3, axis=2)
+    raw = [{"reference": query.copy(), "query": query, "labels": labels}]
+    original = ProcessedDataset(raw)[0]
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        blurred = ProcessedDataset(raw, gaussian_blur_prob=1.0)[0]
+
+    assert not torch.equal(blurred["pixel_values"], original["pixel_values"])
+    torch.testing.assert_close(blurred["pixel_values"], blurred["pixel_values_pair"])
+    torch.testing.assert_close(blurred["labels"], original["labels"])
+
+
 def test_processed_output_size_matches_patch_aligned_tensors():
     labels = np.zeros((29, 40), dtype=np.uint8)
     labels[:, 20:] = 255
     query = np.repeat(labels[..., None], 3, axis=2)
     raw = [{"reference": query, "query": query, "labels": labels}]
     processor = SceneChangeProcessor(patch_size=14)
-    targeted = TargetSizeDataset(raw, size=(31, 36), scale_range=(1, 1))
+    targeted = TargetSizeDataset(raw, size=(31, 36), scale=(1, 1), ratio=(1, 2))
     for dataset in (raw, targeted):
         processed = ProcessedDataset(dataset, processor=processor)
         assert processed.output_size(0) == (28, 42)
@@ -83,3 +118,19 @@ def test_target_size_metadata_does_not_decode_images():
 
     dataset = ProcessedDataset(TargetSizeDataset(UnreadableDataset(), size=(450, 680)))
     assert dataset.output_size(0) == (448, 686)
+
+
+def test_shared_crop_is_sampled_once():
+    query = np.random.default_rng(2).integers(0, 256, (38, 53, 3), dtype=np.uint8)
+    labels = (query[..., 0] > 127).astype(np.uint8) * 255
+    raw = [{"reference": 255 - query, "query": query, "labels": labels}]
+    dataset = TargetSizeDataset(raw, size=(24, 40))
+
+    with patch.object(RandomResizedCrop, "get_params", return_value=(7, 11, 20, 24)) as get_params:
+        sample = dataset[0]
+    get_params.assert_called_once()
+    crop = (11, 7, 35, 27)
+    for key in ("reference", "query", "labels"):
+        interpolation = Image.Resampling.NEAREST if key == "labels" else Image.Resampling.BILINEAR
+        expected = Image.fromarray(raw[0][key]).crop(crop).resize((40, 24), interpolation)
+        np.testing.assert_array_equal(sample[key], np.array(expected))

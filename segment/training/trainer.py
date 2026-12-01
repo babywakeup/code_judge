@@ -3,7 +3,10 @@
 import numpy as np
 import torch
 from torch.nn import functional as F
+from torch.utils.data import DataLoader
 from transformers import Trainer
+
+from ..data import BucketBatchSampler
 
 
 def prediction_masks(logits, labels):
@@ -97,7 +100,7 @@ class SceneChangeTrainer(Trainer):
     rather than retaining dataset-sized full-resolution logits in memory.
     """
 
-    def __init__(self, model, args, **kwargs):
+    def __init__(self, model, args, *, bucket_batches=False, **kwargs):
         args.label_names = ["labels"]
         args.remove_unused_columns = False  # Preserve both image inputs, also under PEFT.
         args.batch_eval_metrics = True
@@ -106,6 +109,47 @@ class SceneChangeTrainer(Trainer):
         kwargs.setdefault("compute_metrics", metrics)
         kwargs.setdefault("preprocess_logits_for_metrics", prediction_masks)
         super().__init__(model=model, args=args, **kwargs)
+        self.bucket_batches = bucket_batches
+        if bucket_batches and self.accelerator.num_processes != 1:
+            raise ValueError(
+                "Bucket training currently requires one Trainer process. "
+                "Run python -m segment.demo directly to use multiple visible GPUs via DataParallel."
+            )
+
+    def _get_dataloader(self, dataset, description, batch_size, sampler_fn=None,
+                        is_training=False, dataloader_key=None):
+        if not self.bucket_batches:
+            return super()._get_dataloader(
+                dataset, description, batch_size, sampler_fn, is_training, dataloader_key,
+            )
+
+        args = self.args
+        sampler = BucketBatchSampler(
+            dataset, batch_size, shuffle=is_training,
+            drop_last=is_training and args.dataloader_drop_last,
+        )
+        if not len(sampler):
+            raise ValueError("No batches available; check batch size and dataloader_drop_last")
+        workers = args.dataloader_num_workers
+        options = {}
+        if workers:
+            for name in ("prefetch_factor", "multiprocessing_context"):
+                value = getattr(args, f"dataloader_{name}", None)
+                if value is not None:
+                    options[name] = value
+        if hasattr(args, "dataloader_in_order"):
+            options["in_order"] = args.dataloader_in_order
+        loader = self.accelerator.prepare(DataLoader(
+            dataset, batch_sampler=sampler, collate_fn=self.data_collator,
+            num_workers=workers, pin_memory=args.dataloader_pin_memory,
+            persistent_workers=bool(workers and args.dataloader_persistent_workers),
+            **options,
+        ))
+        if dataloader_key is not None and args.dataloader_persistent_workers:
+            if not hasattr(self, "_eval_dataloaders"):
+                self._eval_dataloaders = {}
+            self._eval_dataloaders[dataloader_key] = loader
+        return loader
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         result = super().compute_loss(model, inputs, return_outputs, num_items_in_batch)

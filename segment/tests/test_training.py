@@ -8,7 +8,7 @@ from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import numpy as np
 from PIL import Image
@@ -17,12 +17,13 @@ import torch
 from transformers import DINOv3ViTConfig, Dinov2Config, EvalPrediction, Trainer, TrainingArguments
 
 from segment import SceneChangeConfig, SceneChangeForSemanticSegmentation, SceneChangeProcessor
+from segment.data import SD1
 from segment.demo import main
 from segment.models.assets import resolve_local_backbone
 from segment.models.scene_change.peft_utils import get_lora_config
 from segment.training import DataArguments, ModelArguments, SceneChangeTrainer
 from segment.training import TrainingArguments as SceneChangeTrainingArguments
-from segment.training.config import make_backbone_processor, make_model_and_processor, parse_args
+from segment.training.config import DATASET_TYPES, make_backbone_processor, make_datasets, make_model_and_processor, parse_args
 from segment.training.trainer import ReferenceChangeMetrics, SegmentationMetrics, prediction_masks
 
 
@@ -46,6 +47,23 @@ def examples():
 
 
 class TrainingTests(unittest.TestCase):
+    def test_bucket_training_accepts_multiple_devices_in_one_process(self):
+        class ProcessedSamples(list):
+            def output_size(self, index):
+                return self[index]["labels"].shape
+
+        samples = ProcessedSamples(examples() * 2)
+        with tempfile.TemporaryDirectory() as directory:
+            args = SceneChangeTrainingArguments(
+                output_dir=directory, use_cpu=True, per_device_train_batch_size=2, report_to=[],
+            )
+            with patch.object(SceneChangeTrainingArguments, "n_gpu", new_callable=PropertyMock, return_value=2):
+                trainer = SceneChangeTrainer(
+                    model=tiny_model(), args=args, train_dataset=samples, bucket_batches=True,
+                )
+                batch = next(iter(trainer.get_train_dataloader()))
+                self.assertEqual(tuple(batch["labels"].shape), (4, 28, 28))
+
     @classmethod
     def setUpClass(cls):
         cls.threads = torch.get_num_threads()
@@ -229,10 +247,27 @@ class TrainingTests(unittest.TestCase):
                  (["--class-weights", "0", "1"], "positive weights"),
                  (["--image-size", "0"], "image-size"),
                  (["--hflip-prob", "1.1"], "hflip-prob"),
+                 (["--vflip-prob", "1.1"], "vflip-prob"),
+                 (["--gaussian-blur-prob", "1.1"], "gaussian-blur-prob"),
                  (["--fp16", "--bf16"], "fp16.*bf16")]
         for flags, message in cases:
             with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, message):
                 parse_args(["--use-cpu", *flags])
+
+    def test_color_jitter_argument_names(self):
+        for brightness, contrast in (
+            ("--color-jitter-brightness", "--color-jitter-contrast"),
+            ("--brightness-jitter", "--contrast-jitter"),
+        ):
+            with self.subTest(brightness=brightness, contrast=contrast):
+                _, options, _ = parse_args([
+                    "--use-cpu", "--dataset", "btad", "mvtec", "pscd", "vl-cmu-cd", "visa", "sd1",
+                    "--sd1-fraction", "0.4", "--gaussian-blur-prob", "0.2", "--hflip-prob", "0.5",
+                    "--color-jitter-prob", "0.2", brightness, "0.2", contrast, "0.15", "--vflip-prob", "0.5",
+                ])
+                self.assertEqual(options.color_jitter_prob, 0.2)
+                self.assertEqual(options.color_jitter_brightness, 0.2)
+                self.assertEqual(options.color_jitter_contrast, 0.15)
 
     def test_help_groups_model_data_and_native_training_options(self):
         output = StringIO()
@@ -339,43 +374,65 @@ class TrainingTests(unittest.TestCase):
     def test_demo_trains_saves_and_resumes(self):
         with tempfile.TemporaryDirectory() as directory:
             root, output = Path(directory) / "data", Path(directory) / "output"
+            sd1_root = Path(directory) / "sd1"
+            for folder in ("good", "bad"):
+                target = sd1_root / folder
+                target.mkdir(parents=True)
+                for index in range(4):
+                    Image.new("RGB", (40, 32)).save(target / f"{index}.png")
+                    if folder == "bad":
+                        (target / f"{index}.json").write_text(json.dumps({
+                            "imageWidth": 40,
+                            "imageHeight": 32,
+                            "shapes": [{"shape_type": "polygon", "points": [[7, 7], [7, 20], [20, 20]]}],
+                        }))
             for split, name in (("train", "001_1_00_0.png"), ("train", "013_1_00_0.png"),
                                 ("test", "000_1_00_0.png"), ("test", "002_1_00_0.png")):
                 for folder in ("t0", "t1", "mask"):
                     target = root / split / folder
                     target.mkdir(parents=True, exist_ok=True)
-                    shape = (28, 28) if folder == "mask" else (28, 28, 3)
+                    size = (28, 42) if split == "train" else (42, 28)
+                    shape = size if folder == "mask" else (*size, 3)
                     array = np.zeros(shape, dtype=np.uint8)
                     array[7:21, 7:21] = 255
                     Image.fromarray(array).save(target / name)
-                argv = ["--random-backbone", "--use-cpu", "--per-device-train-batch-size", "1",
-                    "--per-device-eval-batch-size", "1", "--data-root", str(root), "--output-dir", str(output),
-                    "--evaluate-test", "--dataloader-num-workers", "1", "--dataloader-persistent-workers",
-                    "--dataloader-pin-memory", "false", "--eval-strategy", "epoch", "--save-strategy", "epoch",
-                    "--num-train-epochs", "1", "--optim", "adamw_torch", "--report-to", "none"]
-            original_evaluate = SceneChangeTrainer.evaluate
-
-            def checked_evaluate(trainer, eval_dataset=None, **kwargs):
-                if kwargs.get("metric_key_prefix") == "test":
-                    loader = trainer.get_eval_dataloader(eval_dataset)
-                    self.assertEqual(len(loader.dataset), 2, "Test evaluation reused the validation loader")
-                return original_evaluate(trainer, eval_dataset, **kwargs)
-
+            argv = ["--random-backbone", "--use-cpu", "--per-device-train-batch-size", "2",
+                "--per-device-eval-batch-size", "2", "--data-root", str(root), "--output-dir", str(output),
+                "--dataloader-num-workers", "1", "--dataloader-persistent-workers",
+                "--dataloader-pin-memory", "false", "--eval-strategy", "epoch", "--save-strategy", "epoch",
+                "--num-train-epochs", "1", "--optim", "adamw_torch", "--report-to", "none"]
             with patch("segment.training.config.resolve_local_backbone", side_effect=AssertionError("No download")), \
-                    patch.object(SceneChangeTrainer, "evaluate", autospec=True, side_effect=checked_evaluate):
+                    patch.dict(DATASET_TYPES, sd1=lambda root=None: SD1(root or sd1_root)):
+                train, val = make_datasets(DataArguments(dataset=["sd1"]), SceneChangeProcessor(), evaluate=True)
+                train_subset = train.dataset
+                self.assertTrue(set(train_subset.indices).isdisjoint(val.dataset.indices))
+                self.assertEqual(len(train) + len(val), 4)
                 result = main([*argv, "--max-steps", "1"])
-                self.assertTrue(np.isfinite(result["validation"]["eval_loss"]))
-                self.assertTrue(np.isfinite(result["test"]["test_f1_score"]))
+                self.assertTrue(np.isfinite(result["eval"]["eval_loss"]))
+                self.assertNotIn("test", result)
                 for name in ("model.safetensors", "preprocessor_config.json", "trainer_state.json",
-                             "train_results.json", "eval_results.json", "test_results.json", "run_config.json",
+                             "train_results.json", "eval_results.json", "run_config.json",
                              "checkpoint-1/optimizer.pt"):
                     self.assertTrue((output / name).is_file(), name)
                 self.assertEqual(json.loads((output / "trainer_state.json").read_text())["global_step"], 1)
                 manifest = json.loads((output / "run_config.json").read_text())
                 self.assertEqual(set(manifest["arguments"]), {"model", "data", "training"})
                 self.assertTrue(manifest["arguments"]["model"]["random_backbone"])
-                self.assertTrue(manifest["arguments"]["data"]["evaluate_test"])
-                self.assertEqual(manifest["arguments"]["training"]["per_device_train_batch_size"], 1)
+                self.assertEqual(manifest["train_samples"], 4)
+                self.assertEqual(manifest["eval_samples"], len(val))
+                self.assertEqual(manifest["eval_source"], "sd1_val")
+                self.assertEqual(manifest["arguments"]["training"]["per_device_train_batch_size"], 2)
+                for stage in ("step-000001", "final-step-000001"):
+                    directory = output / "eval_previews" / stage
+                    self.assertEqual({path.name for path in directory.iterdir()},
+                                     {f"sample-{index:04d}" for index in val.dataset.indices})
+                    for sample in directory.iterdir():
+                        for name in ("reference", "query", "label", "prediction"):
+                            with Image.open(sample / f"{name}.png") as image:
+                                self.assertEqual(image.size, (40, 32))
+                                if name in {"label", "prediction"}:
+                                    self.assertTrue(set(np.unique(image)) <= {0, 255})
+                        self.assertTrue((sample / "comparison.png").is_file())
                 # Resume is self-contained: it must not reload the original foundation model.
                 resume_argv = [arg for arg in argv if arg != "--random-backbone"]
                 main([*resume_argv, "--max-steps", "2", "--resume-from-checkpoint", str(output / "checkpoint-1")])

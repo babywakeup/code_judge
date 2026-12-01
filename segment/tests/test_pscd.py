@@ -123,6 +123,12 @@ class PSCDTests(unittest.TestCase):
         for key in plain:
             torch.testing.assert_close(flipped[key], plain[key].flip(-1))
 
+    def test_synchronized_vertical_flip(self):
+        plain = ProcessedDataset(self.dataset())[0]
+        flipped = ProcessedDataset(self.dataset(), vflip_prob=1)[0]
+        for key in plain:
+            torch.testing.assert_close(flipped[key], plain[key].flip(-2))
+
     def test_validation(self):
         for distance in (-15, -4, 4, 15, 1.5):
             with self.assertRaises(ValueError):
