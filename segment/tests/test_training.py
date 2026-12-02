@@ -14,10 +14,11 @@ import numpy as np
 from PIL import Image
 from safetensors import safe_open
 import torch
+from torch.utils.data import Subset
 from transformers import DINOv3ViTConfig, Dinov2Config, EvalPrediction, Trainer, TrainingArguments
 
 from segment import SceneChangeConfig, SceneChangeForSemanticSegmentation, SceneChangeProcessor
-from segment.data import SD1
+from segment.data import CopyPasteDataset, SD1
 from segment.demo import main
 from segment.models.assets import resolve_local_backbone
 from segment.models.scene_change.peft_utils import get_lora_config
@@ -47,6 +48,35 @@ def examples():
 
 
 class TrainingTests(unittest.TestCase):
+    def test_sd1_copy_paste_stays_inside_training_split(self):
+        class SplitDataset(list):
+            def train_val_split(self):
+                return Subset(self, [0, 2]), Subset(self, [1, 3])
+
+            def spatial_size(self, index):
+                return (28, 42)
+
+        raw_sd1 = SplitDataset([None] * 4)
+        raw_other = [None] * 10
+        with patch.dict(DATASET_TYPES, sd1=lambda _: raw_sd1, pscd=lambda _: raw_other):
+            for selection in (["sd1"], ["pscd", "sd1"]):
+                with self.subTest(selection=selection):
+                    options = DataArguments(dataset=selection, sd1_copy_paste_prob=0, sd1_fraction=0.4)
+                    train, val = make_datasets(options, SceneChangeProcessor(), evaluate=True)
+                    sd1_train = train
+                    if len(selection) == 2:
+                        self.assertIs(train.datasets[0].dataset, raw_other)
+                        repeated = train.datasets[1]
+                        self.assertEqual(repeated.indices, [0, 1] * 4)
+                        sd1_train = repeated.dataset
+                    wrapper = sd1_train.dataset
+                    self.assertIsInstance(wrapper, CopyPasteDataset)
+                    self.assertIs(wrapper.donor_dataset, wrapper.dataset)
+                    self.assertEqual(wrapper.dataset.indices, [0, 2])
+                    self.assertEqual(wrapper.prob, 0)
+                    self.assertEqual(wrapper.spatial_size(0), (28, 42))
+                    self.assertEqual(val.dataset.indices, [1, 3])
+
     def test_bucket_training_accepts_multiple_devices_in_one_process(self):
         class ProcessedSamples(list):
             def output_size(self, index):
@@ -403,8 +433,9 @@ class TrainingTests(unittest.TestCase):
                 "--num-train-epochs", "1", "--optim", "adamw_torch", "--report-to", "none"]
             with patch("segment.training.config.resolve_local_backbone", side_effect=AssertionError("No download")), \
                     patch.dict(DATASET_TYPES, sd1=lambda root=None: SD1(root or sd1_root)):
-                train, val = make_datasets(DataArguments(dataset=["sd1"]), SceneChangeProcessor(), evaluate=True)
-                train_subset = train.dataset
+                train, val = make_datasets(DataArguments(dataset=["sd1"], sd1_copy_paste_prob=0),
+                                           SceneChangeProcessor(), evaluate=True)
+                train_subset = train.dataset.dataset
                 self.assertTrue(set(train_subset.indices).isdisjoint(val.dataset.indices))
                 self.assertEqual(len(train) + len(val), 4)
                 result = main([*argv, "--max-steps", "1"])

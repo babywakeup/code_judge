@@ -4,10 +4,11 @@ from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
+import pytest
 import torch
 from torchvision.transforms import RandomResizedCrop
 
-from segment.data import ProcessedDataset, TargetSizeDataset
+from segment.data import CopyPasteDataset, ProcessedDataset, TargetSizeDataset
 from segment.models.scene_change import SceneChangeProcessor
 
 
@@ -39,6 +40,67 @@ def test_random_resize_crop_keeps_pairs_and_labels_aligned():
     assert raw[0]["query"].shape == (16, 32, 3)
     assert set(processed) == {"pixel_values", "pixel_values_pair", "labels"}
     np.testing.assert_array_equal(processed["labels"], first["labels"] == 255)
+
+
+def test_copy_paste_rescales_one_defect_and_updates_query_mask():
+    pytest.importorskip("albumentations", minversion="2.6.6")
+    labels = np.zeros((28, 28), dtype=np.uint8)
+    query = np.zeros((28, 28, 3), dtype=np.uint8)
+    reference = query.copy()
+    sample = {"reference": reference, "query": query, "labels": labels, "name": "example"}
+    donor_labels = np.zeros((16, 20), dtype=np.uint8)
+    donor_labels[2:6, 2:6] = 255
+    donor_labels[8:12, 2:6] = 255
+    donor_query = np.repeat(donor_labels[..., None], 3, axis=2)
+    donors = [{"query": donor_query, "labels": donor_labels}]
+    dataset = CopyPasteDataset([sample], donor_dataset=donors, prob=1.0, scale=(0.5, 0.5))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        augmented = dataset[0]
+        torch.manual_seed(42)
+        processed = ProcessedDataset(dataset)[0]
+
+    assert augmented["reference"] is reference
+    assert augmented["name"] == "example"
+    assert dataset.spatial_size(0) == (28, 28)
+    assert np.count_nonzero(labels) == 0
+    assert np.count_nonzero(query[..., 0]) == 0
+    assert np.count_nonzero(donor_labels) == 32
+    assert np.count_nonzero(augmented["labels"]) == 4
+    np.testing.assert_array_equal(augmented["query"][..., 0], augmented["labels"])
+    np.testing.assert_array_equal(processed["labels"], augmented["labels"] == 255)
+
+
+def test_copy_paste_rotates_edge_defect_and_its_mask():
+    pytest.importorskip("albumentations", minversion="2.6.6")
+    target_mask = np.zeros((28, 28), dtype=np.uint8)
+    target = np.zeros((28, 28, 3), dtype=np.uint8)
+    donor_mask = np.zeros((16, 20), dtype=np.uint8)
+    donor_mask[:4, :12] = 255
+    donor = np.repeat(donor_mask[..., None], 3, axis=2)
+    wrapper = CopyPasteDataset(
+        [{"query": target, "labels": target_mask}],
+        donor_dataset=[{"query": donor, "labels": donor_mask}],
+        prob=1.0, scale=(1.0, 1.0), rotation_prob=1.0, rotation_range=(90.0, 90.0),
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        sample = wrapper[0]
+    rows, cols = np.nonzero(sample["labels"])
+    assert (np.ptp(rows) + 1, np.ptp(cols) + 1) == (12, 4)
+    assert rows.size == 48
+    np.testing.assert_array_equal(sample["query"][..., 0], sample["labels"])
+
+
+def test_copy_paste_skips_empty_masks_and_disabled_augmentation():
+    labels = np.zeros((16, 16), dtype=np.uint8)
+    query = np.zeros((16, 16, 3), dtype=np.uint8)
+    sample = {"reference": query, "query": query, "labels": labels}
+    assert CopyPasteDataset([sample], prob=0.0)[0] is sample
+    pytest.importorskip("albumentations", minversion="2.6.6")
+    assert CopyPasteDataset([sample], prob=1.0)[0] is sample
+    labels[0, 0] = 255
+    assert CopyPasteDataset([sample], prob=0.0)[0] is sample
 
 
 def test_global_seed_controls_the_augmentation_sequence():

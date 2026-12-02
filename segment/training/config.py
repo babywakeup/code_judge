@@ -4,9 +4,9 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 
 from torch.utils.data import ConcatDataset, Subset
-from transformers import Dinov2Config, HfArgumentParser, TrainingArguments as HFTrainingArguments
+from transformers import DINOv3ViTConfig, Dinov2Config, HfArgumentParser, TrainingArguments as HFTrainingArguments
 
-from ..data import BTAD, MVTec, PSCD, SD1, VLCMUCD, ProcessedDataset, VisA
+from ..data import BTAD, MVTec, PSCD, SD1, VLCMUCD, CopyPasteDataset, ProcessedDataset, VisA
 from ..models.scene_change import SceneChangeConfig, SceneChangeForSemanticSegmentation, SceneChangeProcessor
 from ..models.assets import HF_CACHE_ROOT, resolve_local_backbone
 
@@ -22,6 +22,10 @@ class ModelArguments:
     _argument_group_name = "Model arguments"
     backbone: str = field(default=str(DEFAULT_BACKBONE), metadata={"help": "Local DINOv2/DINOv3 backbone"})
     init_model: str | None = field(default=None, metadata={"help": "Complete saved scene-change model, not an adapter"})
+    decoder_type: str | None = field(default=None, metadata={
+        "choices": ("bilinear", "pixelshuffle"),
+        "help": "Select the decoder architecture. PixelShuffle requires DINOv3 ViT.",
+    })
     random_backbone: bool = field(default=False, metadata={"help": "Tiny offline pipeline check only"})
     unfreeze_backbone: bool = False
     class_weights: list[float] | None = field(default=None, metadata={"help": "Positive CE weights, one per class"})
@@ -56,6 +60,10 @@ class DataArguments:
     })
     gaussian_blur_prob: float = field(default=0.0, metadata={"help": "Probability of paired Gaussian blur"})
     sd1_fraction: float = field(default=0.25, metadata={"help": "Strict lower bound on the SD1 sample fraction in mixed training"})
+    sd1_copy_paste_prob: float = field(default=0.3, metadata={"help": "Copy-Paste probability for the SD1 training split"})
+    sd1_copy_paste_rotation_prob: float = field(default=0.8, metadata={
+        "help": "Probability of rotating each SD1 Copy-Paste donor",
+    })
 
     def __post_init__(self):
         if isinstance(self.dataset, str):
@@ -65,7 +73,8 @@ class DataArguments:
         if self.data_root is not None and len(self.dataset) != 1:
             raise ValueError("data-root is available when training on one dataset")
         for name in ("hflip_prob", "vflip_prob", "color_jitter_prob", "color_jitter_brightness",
-                     "color_jitter_contrast", "gaussian_blur_prob"):
+                     "color_jitter_contrast", "gaussian_blur_prob", "sd1_copy_paste_prob",
+                     "sd1_copy_paste_rotation_prob"):
             if not 0 <= getattr(self, name) <= 1:
                 raise ValueError(f"{name.replace('_', '-')} must be in [0,1]")
         if self.image_size is not None and self.image_size < 1:
@@ -92,15 +101,32 @@ def make_model_and_processor(model_args: ModelArguments, data_args: DataArgument
                              training_args: TrainingArguments):
     checkpoint = training_args.resume_from_checkpoint or model_args.init_model
     if checkpoint:
-        model = SceneChangeForSemanticSegmentation.from_pretrained(checkpoint, local_files_only=True)
+        checkpoint_options = {}
+        if model_args.decoder_type is not None:
+            config = SceneChangeConfig.from_pretrained(checkpoint, local_files_only=True)
+            if training_args.resume_from_checkpoint and model_args.decoder_type != config.decoder_type:
+                raise ValueError("Use --init-model to change decoder type; resume requires the saved architecture")
+            config.decoder_type = model_args.decoder_type
+            config.validate_architecture()
+            checkpoint_options["config"] = config
+        model = SceneChangeForSemanticSegmentation.from_pretrained(
+            checkpoint, local_files_only=True, **checkpoint_options,
+        )
         processor = SceneChangeProcessor.from_pretrained(checkpoint, local_files_only=True)
         if model_args.unfreeze_backbone:
             model.set_backbone_trainable(True)
     else:
-        options = dict(classifier_relu=False, freeze_backbone=not model_args.unfreeze_backbone)
+        decoder_type = model_args.decoder_type or "bilinear"
+        options = dict(classifier_relu=False, freeze_backbone=not model_args.unfreeze_backbone,
+                       decoder_type=decoder_type)
         if model_args.random_backbone:
-            backbone = Dinov2Config(hidden_size=64, num_hidden_layers=2,
-                                     num_attention_heads=4, image_size=56, patch_size=14)
+            if decoder_type == "pixelshuffle":
+                backbone = DINOv3ViTConfig(hidden_size=64, num_hidden_layers=2,
+                                           num_attention_heads=4, image_size=64, patch_size=16,
+                                           intermediate_size=128)
+            else:
+                backbone = Dinov2Config(hidden_size=64, num_hidden_layers=2,
+                                         num_attention_heads=4, image_size=56, patch_size=14)
             model = SceneChangeForSemanticSegmentation(SceneChangeConfig(
                 backbone_config=backbone, dropout=0, **options,
             ))
@@ -144,6 +170,8 @@ def make_datasets(data_args: DataArguments, processor, *, evaluate: bool = False
         source = DATASET_TYPES[name](data_args.data_root)
         if name == "sd1":
             source, sd1_val = source.train_val_split()
+            source = CopyPasteDataset(source, prob=data_args.sd1_copy_paste_prob,
+                                      rotation_prob=data_args.sd1_copy_paste_rotation_prob)
         train_sources.append(ProcessedDataset(source, processor=processor, **train_augmentations))
 
     eval_dataset = None
@@ -154,15 +182,14 @@ def make_datasets(data_args: DataArguments, processor, *, evaluate: bool = False
 
     if len(train_sources) > 1 and "sd1" in data_args.dataset:
         index = data_args.dataset.index("sd1")
-        sd1_train = train_sources[index].dataset
+        sd1_train = train_sources[index]
         pretrain_count = sum(len(source) for source in train_sources) - len(sd1_train)
         fraction = Fraction(str(data_args.sd1_fraction))
         # Add one full copy even if the threshold is already an exact multiple.
         copies = pretrain_count * fraction.numerator // (
             len(sd1_train) * (fraction.denominator - fraction.numerator)
         ) + 1
-        processed_sd1 = ProcessedDataset(sd1_train.dataset, processor=processor, **train_augmentations)
-        train_sources[index] = Subset(processed_sd1, sd1_train.indices * copies)
+        train_sources[index] = Subset(sd1_train, list(range(len(sd1_train))) * copies)
 
     train_dataset = ConcatDataset(train_sources) if len(train_sources) > 1 else train_sources[0]
     print(f"Training on {len(train_dataset)} pairs from {len(train_sources)} sources; "

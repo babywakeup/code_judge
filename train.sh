@@ -25,6 +25,7 @@ fi
 # Mixed training: use --dataset btad mvtec pscd vl-cmu-cd sd1 visa.
 "$PYTHON" -u -m segment.demo \
   --backbone ../../hf_cache/facebook/dinov3-vitb16-pretrain-lvd1689m \
+  --decoder-type pixelshuffle \
   "${init_args[@]}" \
   --dataset sd1 \
   --bf16 \

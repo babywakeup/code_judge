@@ -303,6 +303,8 @@ Trainer 状态以及标准的 train/eval JSON 指标。验证流式累计统计�
 要恢复优化器、调度器、步数与 RNG 状态，请使用 `--resume-from-checkpoint` 指向 Trainer checkpoint 目录。
 设备放置由 Transformers 管理；CPU 使用 `--use-cpu`，GPU 选择使用 `CUDA_VISIBLE_DEVICES`。
 
+DINOv3 ViT 可用 `--decoder-type pixelshuffle` 启用分级上采样，`train.sh` 默认启用。Patch size 为 16 时使用 `×2 → ×2 → ×4`，最后一级直接生成原图大小的 logits。旧 checkpoint 默认按原有 bilinear decoder 加载；如需切换架构，用 `--init-model` 加载 backbone、交互层和 fusion，PixelShuffle decoder 会重新初始化。恢复旧训练时可传 `--decoder-type bilinear`。
+
 ### 分类参数与 Transformers 原生配置
 
 [training/config.py](training/config.py) 使用三组 dataclass，由 `HfArgumentParser` 一次解析：

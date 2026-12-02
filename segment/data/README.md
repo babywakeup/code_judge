@@ -307,3 +307,23 @@ inputs = ProcessedDataset(raw)[0]  # pixel_values、pixel_values_pair、labels
 
 浏览样本请运行 `python -m apps.visa_viewer --no-browser`，详见
 [VisA 查看器说明](../../apps/visa_viewer/README.md)。
+
+## Copy-Paste 训练增强
+
+训练入口默认对 SD1 训练集使用 Copy-Paste，应用概率为 `0.3`。可用 `--sd1-copy-paste-prob 0` 关闭。混合训练时 donor 仍取自划分后的 SD1 训练集。
+
+SD1 的 donor 缺陷在粘贴前有 `0.8` 的概率在 `−180°` 到 `180°` 之间随机旋转。用 `--sd1-copy-paste-rotation-prob` 可调整概率。独立使用 wrapper 时，可以用 `rotation_prob` 启用旋转，并用 `rotation_range` 指定角度范围。
+
+对选定的训练集使用 `CopyPasteDataset`，并将它放在 `ProcessedDataset` 之前。此增强需要 AlbumentationsX 2.6.6 或更新的 2.x 版本及 OpenCV，其他数据集 wrapper 无需安装它们。
+
+```python
+from segment.data import CopyPasteDataset, ProcessedDataset, SD1
+
+train, val = SD1().train_val_split()
+train = ProcessedDataset(CopyPasteDataset(train, prob=0.3, scale=(0.5, 1.0)))
+val = ProcessedDataset(val)
+```
+
+默认从同一训练集的另一张待测图取一个连通缺陷。可以用 `donor_dataset` 指定单独的 donor 集，也可以用 `num_donors` 设置每次抽取的 donor 数。请使用仅包含训练样本的 donor 集。
+
+AlbumentationsX 会裁紧 donor mask、等比例缩小并随机粘贴，允许覆盖已有缺陷。`scale` 是相对适配目标尺寸后的缩放范围。模板图保持原样，待测图和二维 `0/255` 语义 mask 同步更新。抽到的 donor 都没有缺陷时返回原样本。

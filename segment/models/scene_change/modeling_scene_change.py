@@ -155,6 +155,48 @@ class SceneChangePreTrainedModel(PreTrainedModel):
         return super().save_pretrained(*args, **kwargs)
 
 
+class PixelShuffleDecoder(nn.Module):
+    """Expand fused DINOv3 patch features and emit pixel logits at the final stage."""
+
+    def __init__(self, config):
+        super().__init__()
+        remaining = config.backbone_config.patch_size
+        channels = config.decoder_hidden_size
+        width = min(channels, 128)
+        minimum_width = min(width, 32)
+        stages = []
+        while remaining > 4:
+            if remaining % 2 == 0:
+                scale = 2
+            elif remaining % 3 == 0:
+                scale = 3
+            elif remaining <= 8:
+                break
+            else:
+                # Approximate large prime factors with small stages, then resize logits.
+                scale = 2
+            stages.extend((
+                nn.Conv2d(channels, width * scale ** 2, kernel_size=3, padding=1),
+                nn.PixelShuffle(scale),
+                nn.GELU(),
+            ))
+            channels = width
+            width = max(minimum_width, width // 2)
+            remaining //= scale
+
+        if remaining == 1:
+            stages.append(nn.Conv2d(channels, config.num_labels, kernel_size=1))
+        else:
+            stages.extend((
+                nn.Conv2d(channels, config.num_labels * remaining ** 2, kernel_size=3, padding=1),
+                nn.PixelShuffle(remaining),
+            ))
+        self.layers = nn.Sequential(*stages)
+
+    def forward(self, fused):
+        return self.layers(fused)
+
+
 class SceneChangeForSemanticSegmentation(SceneChangePreTrainedModel):
     """Shared DINOv2/DINOv3 features, paired interactions and a pixel-change head."""
 
@@ -184,7 +226,10 @@ class SceneChangeForSemanticSegmentation(SceneChangePreTrainedModel):
             dim if single else dim * 2, config.decoder_hidden_size,
             kernel_size=3, padding=0 if single else 1,
         )
-        self.classifier = nn.Conv2d(config.decoder_hidden_size, config.num_labels, kernel_size=1)
+        if config.decoder_type == "pixelshuffle":
+            self.decoder = PixelShuffleDecoder(config)
+        else:
+            self.classifier = nn.Conv2d(config.decoder_hidden_size, config.num_labels, kernel_size=1)
         self.gradient_checkpointing = False
         self.post_init()
         self.set_backbone_trainable(
@@ -294,10 +339,17 @@ class SceneChangeForSemanticSegmentation(SceneChangePreTrainedModel):
         fused = fused.transpose(1, 2).reshape(x.shape[0], -1, image_size[0] // patch, image_size[1] // patch)
         if self.config.attention_mode == "single_cross" and min(fused.shape[-2:]) < 3:
             raise ValueError("single_cross requires at least a 3x3 patch grid")
-        logits = self.classifier(F.relu(self.fusion(fused)))
-        if self.config.classifier_relu:
-            logits = F.relu(logits)
-        return F.interpolate(logits, size=self.config.output_size or image_size, mode="bilinear", align_corners=False)
+        fused = F.relu(self.fusion(fused))
+        if self.config.decoder_type == "pixelshuffle":
+            logits = self.decoder(fused)
+        else:
+            logits = self.classifier(fused)
+            if self.config.classifier_relu:
+                logits = F.relu(logits)
+        output_size = tuple(self.config.output_size or image_size)
+        if logits.shape[-2:] != output_size:
+            logits = F.interpolate(logits, size=output_size, mode="bilinear", align_corners=False)
+        return logits
 
     def forward(self, pixel_values, pixel_values_pair, labels=None,
                 output_hidden_states=None, return_dict=None, num_items_in_batch=None):

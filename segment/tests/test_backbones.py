@@ -27,6 +27,34 @@ def tiny_backbone(kind):
 
 
 class BackboneTests(unittest.TestCase):
+    def test_dinov3_pixelshuffle_decoder_forward_backward_and_reload(self):
+        for patch_size, expected_scales in ((16, [2, 2, 4]), (8, [2, 4]), (11, [2, 5])):
+            with self.subTest(patch_size=patch_size):
+                backbone = tiny_backbone("dinov3_vit")
+                backbone.patch_size = patch_size
+                model = SceneChangeForSemanticSegmentation(SceneChangeConfig(
+                    backbone_config=backbone, decoder_type="pixelshuffle", classifier_relu=False,
+                ))
+                self.assertEqual(
+                    [layer.upscale_factor for layer in model.decoder.modules() if isinstance(layer, torch.nn.PixelShuffle)],
+                    expected_scales,
+                )
+                images = torch.randn(1, 3, patch_size * 2, patch_size * 3)
+                labels = torch.zeros((1, *images.shape[-2:]), dtype=torch.long)
+                output = model(images, images.flip(-1), labels=labels)
+                self.assertEqual(output.logits.shape, (1, 2, *images.shape[-2:]))
+                output.loss.backward()
+                self.assertTrue(all(param.grad is not None for param in model.decoder.parameters()))
+                if patch_size == 16:
+                    with tempfile.TemporaryDirectory() as directory:
+                        model.save_pretrained(directory)
+                        loaded = SceneChangeForSemanticSegmentation.from_pretrained(directory)
+                        self.assertEqual(loaded.config.decoder_type, "pixelshuffle")
+                        with torch.no_grad():
+                            torch.testing.assert_close(
+                                loaded(images, images).logits, model.eval()(images, images).logits,
+                            )
+
     @classmethod
     def setUpClass(cls):
         cls.previous_threads = torch.get_num_threads()
