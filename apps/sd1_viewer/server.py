@@ -95,7 +95,7 @@ class Dataset:
 @dataclass(frozen=True)
 class ViewerConfig:
     dataset: Dataset | None
-    predict_overlay: Callable[[Path], bytes] | None = None
+    predict_overlay: Callable[..., bytes] | None = None
     template_name: str | None = None
     checkpoint: str = ''
     template: str = ''
@@ -174,7 +174,10 @@ def make_server(dataset, host='127.0.0.1', port=7875, *,
                     path = None
                 if path is None:
                     return self.send_json({'error': '找不到待测图片'}, status=404)
-                overlay = config.predict_overlay(path)
+                if parse_qs(url.query).get('format') == ['confidence']:
+                    overlay = config.predict_overlay(path, confidence=True)
+                else:
+                    overlay = config.predict_overlay(path)
             except ValueError as exc:
                 return self.send_json({'error': str(exc)}, status=422)
             except OSError:
@@ -268,17 +271,23 @@ def make_server(dataset, host='127.0.0.1', port=7875, *,
 
 
 def load_predictor(checkpoint, template, device):
+    import numpy as np
     from PIL import Image
     from segment.segmenter import Segmenter
 
     segmenter = Segmenter(checkpoint, template, device=device)
 
-    def predict_overlay(path):
-        mask = Image.fromarray(segmenter.predict(path))
-        overlay = Image.new('RGBA', mask.size, (255, 64, 80, 0))
-        overlay.putalpha(mask.point([0] + [130] * 255))
+    def predict_overlay(path, *, confidence=False):
+        if confidence:
+            # Rounding up preserves strict comparisons at whole-percent thresholds.
+            scores = np.ceil(segmenter.predict_confidence(path) * 100).astype(np.uint8)
+            result = Image.fromarray(scores)
+        else:
+            mask = Image.fromarray(segmenter.predict(path))
+            result = Image.new('RGBA', mask.size, (255, 64, 80, 0))
+            result.putalpha(mask.point([0] + [130] * 255))
         buffer = BytesIO()
-        overlay.save(buffer, format='PNG')
+        result.save(buffer, format='PNG')
         return buffer.getvalue()
 
     return predict_overlay

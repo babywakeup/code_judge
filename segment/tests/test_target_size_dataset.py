@@ -71,6 +71,28 @@ def test_copy_paste_rescales_one_defect_and_updates_query_mask():
     np.testing.assert_array_equal(processed["labels"], augmented["labels"] == 255)
 
 
+def test_copy_paste_changes_diagonal_defect_ratio_in_its_own_axes():
+    pytest.importorskip("albumentations", minversion="2.6.6")
+    cv2 = pytest.importorskip("cv2")
+    rows, cols = np.indices((64, 64))
+    footprint = (np.abs(rows - cols) <= 4) & (np.abs(rows + cols - 63) <= 24)
+    donor = {"query": np.repeat(np.where(footprint, 200, 100).astype(np.uint8)[..., None], 3, axis=2),
+             "labels": footprint.astype(np.uint8) * 255}
+    target = {"query": np.zeros((96, 96, 3), dtype=np.uint8),
+              "labels": np.zeros((96, 96), dtype=np.uint8)}
+    dataset = CopyPasteDataset([target], donor_dataset=[donor], prob=1.0, scale=(1.0, 1.0),
+                               ratio_prob=1.0, ratio_range=(1.25, 1.25))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        sample = dataset[0]
+    _, original_sides, original_angle = cv2.minAreaRect(cv2.findNonZero(donor["labels"]))
+    _, pasted_sides, pasted_angle = cv2.minAreaRect(cv2.findNonZero(sample["labels"]))
+    assert max(pasted_sides) / min(pasted_sides) > 1.1 * max(original_sides) / min(original_sides)
+    assert pasted_angle == pytest.approx(original_angle, abs=2)
+    assert np.count_nonzero(sample["labels"]) == pytest.approx(footprint.sum(), rel=0.15)
+    np.testing.assert_array_equal(sample["query"][..., 0] > 0, sample["labels"] == 255)
+
+
 def test_copy_paste_rotates_edge_defect_and_its_mask():
     pytest.importorskip("albumentations", minversion="2.6.6")
     target_mask = np.zeros((28, 28), dtype=np.uint8)
@@ -90,6 +112,53 @@ def test_copy_paste_rotates_edge_defect_and_its_mask():
     assert (np.ptp(rows) + 1, np.ptp(cols) + 1) == (12, 4)
     assert rows.size == 48
     np.testing.assert_array_equal(sample["query"][..., 0], sample["labels"])
+
+
+@pytest.mark.parametrize("blend_mode", ["hard", "gaussian"])
+def test_copy_paste_opacity_preserves_background_and_binary_mask(blend_mode):
+    pytest.importorskip("albumentations", minversion="2.6.6")
+    target = np.full((28, 28, 3), 50, dtype=np.uint8)
+    labels = np.zeros((28, 28), dtype=np.uint8)
+    donor = {"query": np.full((7, 7, 3), 200, dtype=np.uint8),
+             "labels": np.full((7, 7), 255, dtype=np.uint8)}
+    dataset = CopyPasteDataset(
+        [{"query": target, "labels": labels}], donor_dataset=[donor],
+        prob=1.0, scale=(1.0, 1.0), opacity_range=(0.5, 0.5),
+        blend_mode=blend_mode, blend_sigma_range=(0.7, 0.7),
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        result = dataset[0]
+    footprint = result["labels"] == 255
+    assert footprint.sum() == 49
+    assert np.all(result["labels"][~footprint] == 0)
+    assert np.all(result["query"][~footprint] == 50)
+    pixels = result["query"][footprint]
+    assert pixels.max() == 125
+    if blend_mode == "hard":
+        assert pixels.min() == 125
+    else:
+        assert 50 < pixels.min() < 125
+    assert np.all(target == 50)
+
+
+@pytest.mark.parametrize("brightness", [0.0, 0.2])
+def test_copy_paste_donor_color_keeps_the_footprint(brightness):
+    pytest.importorskip("albumentations", minversion="2.6.6")
+    footprint = np.full((5, 5), 255, dtype=np.uint8)
+    donor = {"query": np.broadcast_to(np.array([150, 100, 50], dtype=np.uint8), (5, 5, 3)).copy(),
+             "labels": footprint}
+    dataset = CopyPasteDataset([donor], color_jitter_prob=1.0, color_jitter_brightness=brightness,
+                               color_jitter_contrast=0.0)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        metadata = dataset._defect_metadata(donor)
+    if brightness:
+        assert np.any(metadata["image"] != donor["query"])
+    else:
+        np.testing.assert_array_equal(metadata["image"], donor["query"])
+    np.testing.assert_array_equal(metadata["semantic_mask"], footprint)
+    assert np.all(donor["query"] == [150, 100, 50])
 
 
 def test_copy_paste_skips_empty_masks_and_disabled_augmentation():

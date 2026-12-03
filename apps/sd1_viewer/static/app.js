@@ -1,7 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const state = {items: [], total: 0, offset: 0, limit: 80, current: null, image: null, selected: -1, scale: 1, x: 0, y: 0, fit: true, loadToken: 0, queryToken: 0};
-const prediction = {overlay: null, busy: false};
+const prediction = {mask: null, busy: false, frame: null};
 let revision;
 const canvas = $('canvas'), ctx = canvas.getContext('2d');
 const statusNames = {paired: '图片 + 标注', image_only: '缺少标注', annotation_only: '缺少图片'};
@@ -77,12 +77,39 @@ async function select(id) {
 }
 function updatePredictionControls() {
   $('predict').disabled = !state.image || prediction.busy;
-  $('showPrediction').disabled = !prediction.overlay;
+  $('showPrediction').disabled = !prediction.mask;
+  $('confidence').disabled = !prediction.mask;
 }
 function resetPrediction() {
-  prediction.overlay = null;
+  prediction.mask = null;
   $('predictionStatus').textContent = '';
   updatePredictionControls();
+}
+function readConfidenceMap(image) {
+  const overlay = document.createElement('canvas');
+  overlay.width = image.naturalWidth;
+  overlay.height = image.naturalHeight;
+  const context = overlay.getContext('2d');
+  context.drawImage(image, 0, 0);
+  const pixels = context.getImageData(0, 0, overlay.width, overlay.height);
+  const scores = new Uint8Array(overlay.width * overlay.height);
+  for (let i = 0, j = 0; i < scores.length; i++, j += 4) {
+    scores[i] = pixels.data[j];
+    pixels.data[j] = 255;
+    pixels.data[j + 1] = 64;
+    pixels.data[j + 2] = 80;
+  }
+  return {overlay, context, pixels, scores};
+}
+function drawPrediction() {
+  if (!prediction.mask) return;
+  const {context, pixels, scores} = prediction.mask;
+  const threshold = $('confidence').valueAsNumber;
+  for (let i = 0, j = 3; i < scores.length; i++, j += 4) {
+    pixels.data[j] = scores[i] > threshold ? 130 : 0;
+  }
+  context.putImageData(pixels, 0, 0);
+  draw();
 }
 async function runPrediction() {
   if (!state.image || prediction.busy) return;
@@ -92,21 +119,21 @@ async function runPrediction() {
   updatePredictionControls();
   let objectUrl;
   try {
-    const response = await fetch(atRevision('/api/predict/' + state.current.id), {method: 'POST'});
+    const response = await fetch(atRevision('/api/predict/' + state.current.id) + '&format=confidence', {method: 'POST'});
     if (token !== state.loadToken) return;
     if (!response.ok) {
       const result = await response.json().catch(() => ({}));
       throw new Error(result.error || `推理失败 (${response.status})`);
     }
     objectUrl = URL.createObjectURL(await response.blob());
-    const overlay = new Image();
-    overlay.src = objectUrl;
-    await overlay.decode();
+    const scores = new Image();
+    scores.src = objectUrl;
+    await scores.decode();
     if (token !== state.loadToken) return;
-    prediction.overlay = overlay;
+    prediction.mask = readConfidenceMap(scores);
     $('showPrediction').checked = true;
     $('predictionStatus').textContent = '推理完成';
-    draw();
+    drawPrediction();
   } catch (error) {
     if (token === state.loadToken) $('predictionStatus').textContent = error.message;
   } finally {
@@ -132,7 +159,14 @@ function chooseObject(index) {
   $('objectInfo').textContent = `${obj.label} · ${(x2-x1).toFixed(0)} × ${(y2-y1).toFixed(0)} px\n坐标 [${obj.box.join(', ')}] · difficult=${obj.difficult}`;
   draw(); drawCrop();
 }
-function sizeCanvas(c) {const r = c.getBoundingClientRect(), dpr = window.devicePixelRatio || 1; c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr); const context = c.getContext('2d'); context.setTransform(dpr, 0, 0, dpr, 0, 0); return [r.width, r.height];}
+function sizeCanvas(c) {
+  const r = c.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  const width = Math.round(r.width * dpr), height = Math.round(r.height * dpr);
+  if (c.width !== width) c.width = width;
+  if (c.height !== height) c.height = height;
+  c.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
+  return [r.width, r.height];
+}
 function fit() {
   if (!state.image) return; state.fit = true;
   state.scale = Math.max(.01, Math.min((canvas.clientWidth - 40) / state.image.naturalWidth, (canvas.clientHeight - 40) / state.image.naturalHeight));
@@ -142,7 +176,7 @@ function center() {state.x = (canvas.clientWidth - state.image.naturalWidth * st
 function draw() {
   const [w,h] = sizeCanvas(canvas); ctx.clearRect(0,0,w,h); if (!state.image) return;
   const s = state.scale; ctx.save(); ctx.translate(state.x,state.y); ctx.scale(s,s); ctx.drawImage(state.image,0,0);
-  if (prediction.overlay && $('showPrediction').checked) ctx.drawImage(prediction.overlay, 0, 0);
+  if (prediction.mask && $('showPrediction').checked) ctx.drawImage(prediction.mask.overlay, 0, 0);
   if ($('boxes').checked) (state.current?.objects || []).forEach((obj,i) => {
     const [x1,y1,x2,y2] = obj.box, selected = state.selected === i;
     ctx.strokeStyle = selected ? '#fff' : color(obj.label); ctx.fillStyle = color(obj.label); ctx.lineWidth = (selected ? 3 : 2) / s;
@@ -190,6 +224,14 @@ $('fit').onclick=fit; $('actual').onclick=()=>{if(state.image){state.scale=1;sta
 $('zoomIn').onclick=()=>zoom(1.25); $('zoomOut').onclick=()=>zoom(.8);
 $('boxes').onchange=draw; $('names').onchange=draw;
 $('showPrediction').onchange = draw;
+$('confidence').oninput = event => {
+  $('confidenceValue').textContent = event.target.value + '%';
+  if (prediction.frame !== null) return;
+  prediction.frame = requestAnimationFrame(() => {
+    prediction.frame = null;
+    drawPrediction();
+  });
+};
 $('predict').onclick = runPrediction;
 $('configForm').onsubmit = configure;
 $('prev').onclick=()=>navigate(-1); $('next').onclick=()=>navigate(1);

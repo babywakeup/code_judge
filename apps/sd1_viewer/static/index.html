@@ -28,6 +28,11 @@
   <div class="toolbar" id="predictionToolbar" hidden>
     <button id="predict" disabled>运行推理</button>
     <label class="check"><input id="showPrediction" type="checkbox" checked disabled>预测叠层</label>
+    <div class="confidence">
+      <label for="confidence">置信度阈值</label>
+      <input id="confidence" type="range" min="0" max="100" step="1" value="50" disabled>
+      <span id="confidenceValue">50%</span>
+    </div>
     <span id="predictionTemplate"></span>
     <span id="predictionStatus" role="status"></span>
   </div>

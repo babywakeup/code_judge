@@ -3,6 +3,10 @@
 #predictionTemplate,#predictionStatus{font-size:12px;overflow-wrap:anywhere}
 #predictionTemplate{color:var(--muted)}
 #predictionStatus{color:var(--accent)}
+.confidence{display:flex;align-items:center;gap:6px;margin-left:5px;white-space:nowrap}
+.confidence label{margin:0}
+.confidence input{width:110px;accent-color:var(--accent)}
+#confidenceValue{min-width:4ch;color:var(--muted);font-variant-numeric:tabular-nums}
 #configPanel{margin:0 0 12px;flex-shrink:0}
 #configForm{padding-top:10px}
 #configForm input{display:block;width:100%;margin-top:5px;padding:6px 8px;color:inherit;background:#1b2431;border:1px solid #354154;border-radius:5px}

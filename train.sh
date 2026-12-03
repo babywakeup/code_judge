@@ -5,7 +5,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 PYTHON="${PYTHON:-/mnt/wh_intern/Public/zrx/projects/.venv/bin/python}"
 OUTPUT_DIR="${OUTPUT_DIR:-outputs/dinov3-mixed-$(date +%Y%m%d-%H%M%S)}"
-INIT_MODEL="${INIT_MODEL-outputs/dinov3-mixed-20261201-101054/checkpoint-3762}"
+INIT_MODEL="${INIT_MODEL-outputs/dinov3-mixed-20261202-112818/checkpoint-4500}"
 mkdir -p "$OUTPUT_DIR"
 
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-1}"
@@ -34,11 +34,11 @@ fi
   --per-device-eval-batch-size 4 \
   --dataloader-num-workers 8 \
   --dataloader-persistent-workers \
-  --num-train-epochs 10 \
-  --learning-rate 1e-5 \
+  --num-train-epochs 2 \
+  --learning-rate 1e-6 \
   --weight-decay 0 \
   --optim adamw_torch \
-  --class-weights 0.025 0.975 \
+  --class-weights 0.2 0.8 \
   --hflip-prob 0.5 \
   --lr-scheduler-type cosine \
   --warmup-ratio 0.1 \

@@ -314,6 +314,12 @@ inputs = ProcessedDataset(raw)[0]  # pixel_values、pixel_values_pair、labels
 
 SD1 的 donor 缺陷在粘贴前有 `0.8` 的概率在 `−180°` 到 `180°` 之间随机旋转。用 `--sd1-copy-paste-rotation-prob` 可调整概率。独立使用 wrapper 时，可以用 `rotation_prob` 启用旋转，并用 `rotation_range` 指定角度范围。
 
+随机旋转前，SD1 默认以 `0.3` 的概率沿 donor 缺陷的旋转最小面积外接矩形的长短轴改变形状。设采样倍率为 `r`，长轴乘 `√r`、短轴除以 `√r`，连续几何下保持面积。用 `--sd1-copy-paste-ratio-prob` 调整概率，`--sd1-copy-paste-ratio-range 0.8 1.25` 指定倍率范围。独立使用 wrapper 时可设置 `ratio_prob` 和 `ratio_range`。
+
+SD1 默认还对 donor 单独应用亮度和对比度扰动（概率 `0.5`、幅度各 `±10%`），融合时为每个缺陷独立采样不透明度 `0.85–1.0`，高斯羽化的 sigma 为 `0.3–0.7`。颜色、透明度和羽化仅作用于粘贴区域的 RGB，语义 mask 保持二值。
+
+对应的训练选项为 `--sd1-copy-paste-color-prob`、`--sd1-copy-paste-opacity-range`、`--sd1-copy-paste-blend-mode` 和 `--sd1-copy-paste-blend-sigma-range`。纯硬粘贴可使用 `--sd1-copy-paste-opacity-range 1 1 --sd1-copy-paste-blend-mode hard`。
+
 对选定的训练集使用 `CopyPasteDataset`，并将它放在 `ProcessedDataset` 之前。此增强需要 AlbumentationsX 2.6.6 或更新的 2.x 版本及 OpenCV，其他数据集 wrapper 无需安装它们。
 
 ```python

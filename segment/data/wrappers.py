@@ -1,7 +1,7 @@
 """Augment raw image pairs and prepare model inputs."""
 
 from copy import copy
-from math import ceil, hypot, isfinite
+from math import ceil, exp, hypot, isfinite, log
 
 import numpy as np
 from PIL import Image
@@ -61,11 +61,19 @@ class CopyPasteDataset(Dataset):
     def __init__(self, dataset: Dataset, *, donor_dataset: Dataset | None = None,
                  prob: float = 0.3, scale: tuple[float, float] = (0.3, 1.0),
                  num_donors: int = 1, rotation_prob: float = 0.0,
-                 rotation_range: tuple[float, float] = (-180.0, 180.0)):
+                 rotation_range: tuple[float, float] = (-180.0, 180.0),
+                 color_jitter_prob: float = 0.0, color_jitter_brightness: float = 0.1,
+                 color_jitter_contrast: float = 0.1, opacity_range: tuple[float, float] = (1.0, 1.0),
+                 blend_mode: str = "hard", blend_sigma_range: tuple[float, float] = (0.3, 0.7),
+                 ratio_prob: float = 0.0, ratio_range: tuple[float, float] = (0.8, 1.25)):
         if not 0 <= prob <= 1:
             raise ValueError("prob must be in [0,1]")
         if len(scale) != 2 or not 0 < scale[0] <= scale[1] < float("inf"):
             raise ValueError("scale must contain two ordered positive, finite factors")
+        if not 0 <= ratio_prob <= 1:
+            raise ValueError("ratio_prob must be in [0,1]")
+        if len(ratio_range) != 2 or not 0 < ratio_range[0] <= ratio_range[1] < float("inf"):
+            raise ValueError("ratio_range must contain two ordered positive, finite factors")
         if type(num_donors) is not int or num_donors < 1:
             raise ValueError("num_donors must be a positive integer")
         if not 0 <= rotation_prob <= 1:
@@ -73,24 +81,52 @@ class CopyPasteDataset(Dataset):
         if (len(rotation_range) != 2 or not all(map(isfinite, rotation_range))
                 or rotation_range[0] > rotation_range[1]):
             raise ValueError("rotation_range must contain two ordered finite angles")
+        for name, value in (
+            ("color_jitter_prob", color_jitter_prob), ("color_jitter_brightness", color_jitter_brightness),
+            ("color_jitter_contrast", color_jitter_contrast),
+        ):
+            if not 0 <= value <= 1:
+                raise ValueError(f"{name} must be in [0,1]")
+        if len(opacity_range) != 2 or not 0 < opacity_range[0] <= opacity_range[1] <= 1:
+            raise ValueError("opacity_range must contain two ordered values in (0,1]")
+        if blend_mode not in ("hard", "gaussian"):
+            raise ValueError("blend_mode must be hard or gaussian")
+        if len(blend_sigma_range) != 2 or not 0 <= blend_sigma_range[0] <= blend_sigma_range[1] < float("inf"):
+            raise ValueError("blend_sigma_range must contain two ordered nonnegative finite values")
         self.dataset = dataset
         self.donor_dataset = dataset if donor_dataset is None else donor_dataset
         self.prob = prob
         self.scale = tuple(scale)
         self.num_donors = num_donors
+        self.ratio_prob = ratio_prob
+        self._log_ratio_range = tuple(log(value) for value in ratio_range)
         self.rotation_prob = rotation_prob
+        self.opacity_range = tuple(opacity_range)
+        self.blend_mode = blend_mode
         self._donor_rotation = None
+        self._donor_color = None
         if self.prob:
             try:
-                from albumentations import Compose, CopyAndPaste, Rotate
+                from albumentations import ColorJitter, Compose, CopyAndPaste, Rotate
             except ImportError as exc:
                 raise ImportError("CopyPasteDataset requires AlbumentationsX >= 2.6.6 and OpenCV") from exc
             self._transform = Compose(
-                [CopyAndPaste(scale_range=self.scale, p=1.0)], telemetry=False,
+                [CopyAndPaste(scale_range=self.scale, blend_mode=blend_mode,
+                              blend_sigma_range=blend_sigma_range, p=1.0)],
+                telemetry=False,
             )
             if self.rotation_prob:
                 self._donor_rotation = Compose(
                     [Rotate(angle_range=rotation_range, p=1.0)], telemetry=False,
+                )
+            if color_jitter_prob:
+                self._donor_color = Compose(
+                    [ColorJitter(
+                        brightness_range=(1 - color_jitter_brightness, 1 + color_jitter_brightness),
+                        contrast_range=(1 - color_jitter_contrast, 1 + color_jitter_contrast),
+                        saturation_range=(1, 1), hue_range=(0, 0), p=color_jitter_prob,
+                    )],
+                    telemetry=False,
                 )
 
     @property
@@ -113,13 +149,52 @@ class CopyPasteDataset(Dataset):
     def __getitem__(self, index: int) -> dict:
         return self._apply_copy_paste(self.dataset[index], index)
 
+    def _resize_donor_aspect_ratio(
+        self, image: np.ndarray, footprint: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if not self.ratio_prob or torch.rand(()).item() >= self.ratio_prob:
+            return image, footprint
+
+        import cv2
+
+        points = cv2.findNonZero(footprint)
+        if len(points) < 2:
+            return image, footprint
+        rectangle = cv2.minAreaRect(points)
+        corners = cv2.boxPoints(rectangle)
+        edges = np.roll(corners, -1, axis=0) - corners
+        long_edge = max(edges, key=lambda edge: edge @ edge)
+        length = np.linalg.norm(long_edge)
+        if length == 0:
+            return image, footprint
+        long_axis = long_edge / length
+
+        log_ratio = torch.empty((), dtype=torch.float64).uniform_(*self._log_ratio_range).item()
+        long_scale = exp(log_ratio / 2)
+        short_scale = 1 / long_scale
+        linear = short_scale * np.eye(2) + (long_scale - short_scale) * np.outer(long_axis, long_axis)
+        center = np.asarray(rectangle[0])
+        offset = center - linear @ center
+
+        # Bound the full transformed pixel cells to avoid clipping the donor.
+        height, width = footprint.shape
+        bounds = (np.array([[0, 0], [width, 0], [0, height], [width, height]]) - 0.5) @ linear.T + offset
+        origin = np.floor(bounds.min(axis=0) + 0.5).astype(int)
+        end = np.ceil(bounds.max(axis=0) + 0.5).astype(int)
+        size = tuple(map(int, end - origin))
+        matrix = np.column_stack((linear, offset - origin))
+        resized_mask = cv2.warpAffine(footprint, matrix, size, flags=cv2.INTER_NEAREST)
+        if not resized_mask.any():
+            return image, footprint
+        resized_image = cv2.warpAffine(
+            image, matrix, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
+        )
+        return resized_image, resized_mask
+
     def _rotate_donor(self, image: np.ndarray, footprint: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if self._donor_rotation is None or torch.rand(()).item() >= self.rotation_prob:
             return image, footprint
 
-        rows, cols = np.nonzero(footprint)
-        crop = np.s_[rows.min():rows.max() + 1, cols.min():cols.max() + 1]
-        image, footprint = image[crop], footprint[crop]
         height, width = footprint.shape
         # A square wider than the crop's diagonal keeps the full defect at any angle.
         side = ceil(hypot(height, width)) + 2
@@ -142,8 +217,37 @@ class CopyPasteDataset(Dataset):
             return None
         component = torch.randint(1, count + 1, ()).item()
         footprint = (components == component).astype(np.uint8)
-        image, footprint = self._rotate_donor(donor["query"], footprint)
+        image = donor["query"]
+        if self.ratio_prob or self._donor_rotation is not None or self._donor_color is not None:
+            rows, cols = np.nonzero(footprint)
+            crop = np.s_[rows.min():rows.max() + 1, cols.min():cols.max() + 1]
+            image, footprint = self._resize_donor_aspect_ratio(image[crop], footprint[crop])
+            image, footprint = self._rotate_donor(image, footprint)
+        if self._donor_color is not None:
+            image = self._donor_color(image=image, invocation_seed=torch.randint(2**32, ()).item())["image"]
         return {"image": image, "mask": footprint, "semantic_mask": footprint * 255}
+
+    def _paste(self, image: np.ndarray, labels: np.ndarray, donors: list[dict]) -> dict:
+        return self._transform(
+            image=image, mask=labels, copy_paste_metadata=donors,
+            invocation_seed=torch.randint(2**32, ()).item(),
+        )
+
+    def _paste_donors(self, image: np.ndarray, labels: np.ndarray, donors: list[dict]) -> dict:
+        if self.blend_mode == "hard" and self.opacity_range == (1.0, 1.0):
+            return self._paste(image, labels, donors)
+
+        image, labels = image.copy(), labels.copy()
+        empty_mask = np.zeros_like(labels)
+        for donor in donors:
+            # An empty target mask lets us recover the new footprint even over an existing defect.
+            result = self._paste(image, empty_mask, [donor])
+            pasted = result["mask"] == 255
+            opacity = torch.empty(()).uniform_(*self.opacity_range).item()
+            blended = (1 - opacity) * image[pasted] + opacity * result["image"][pasted]
+            image[pasted] = np.rint(blended).astype(image.dtype)
+            labels[pasted] = 255
+        return {"image": image, "mask": labels}
 
     def _apply_copy_paste(self, sample: dict, index: int) -> dict:
         if not self.prob or torch.rand(()).item() >= self.prob:
@@ -167,16 +271,17 @@ class CopyPasteDataset(Dataset):
                 metadata.append(defect)
         if not metadata:
             return sample
-        result = self._transform(
-            image=sample["query"], mask=sample["labels"], copy_paste_metadata=metadata,
-            invocation_seed=torch.randint(2**32, ()).item(),
-        )
-        # #写一段保存result["image"]，result["mask"]的代码
-        # import os
-        # import imageio
-        # os.makedirs("output", exist_ok=True)
-        # imageio.imwrite(os.path.join("output", f"image_{index}.png"), result["image"])
-        # imageio.imwrite(os.path.join("output", f"mask_{index}.png"), result["mask"])
+        result = self._paste_donors(sample["query"], sample["labels"], metadata)
+        # Copy-Paste 调试预览，正式训练时可注释此块。
+        # from pathlib import Path
+        # from uuid import uuid4
+
+        # preview_dir = Path("output")
+        # preview_dir.mkdir(exist_ok=True)
+        # image = Image.fromarray(result["image"])
+        # alpha = Image.fromarray(result["mask"]).point([0] * 255 + [112])
+        # overlay = Image.composite(Image.new("RGB", image.size, (255, 0, 0)), image, alpha)
+        # overlay.save(preview_dir / f"copy_paste_{uuid4().hex}.png")
 
         return {**sample, "query": result["image"], "labels": result["mask"]}
 

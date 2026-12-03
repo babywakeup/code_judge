@@ -61,8 +61,26 @@ class DataArguments:
     gaussian_blur_prob: float = field(default=0.0, metadata={"help": "Probability of paired Gaussian blur"})
     sd1_fraction: float = field(default=0.25, metadata={"help": "Strict lower bound on the SD1 sample fraction in mixed training"})
     sd1_copy_paste_prob: float = field(default=0.3, metadata={"help": "Copy-Paste probability for the SD1 training split"})
+    sd1_copy_paste_ratio_prob: float = field(default=0.3, metadata={
+        "help": "Probability of aspect-ratio jitter for each SD1 Copy-Paste donor",
+    })
+    sd1_copy_paste_ratio_range: list[float] = field(default_factory=lambda: [0.5, 1.5], metadata={
+        "help": "Minimum and maximum aspect-ratio multiplier for an SD1 Copy-Paste donor",
+    })
     sd1_copy_paste_rotation_prob: float = field(default=0.8, metadata={
         "help": "Probability of rotating each SD1 Copy-Paste donor",
+    })
+    sd1_copy_paste_color_prob: float = field(default=0.5, metadata={
+        "help": "Probability of brightness and contrast jitter for each SD1 Copy-Paste donor",
+    })
+    sd1_copy_paste_opacity_range: list[float] = field(default_factory=lambda: [0.5, 1.0], metadata={
+        "help": "Minimum and maximum opacity for an SD1 Copy-Paste donor",
+    })
+    sd1_copy_paste_blend_mode: str = field(default="gaussian", metadata={
+        "choices": ("hard", "gaussian"), "help": "Edge blending mode for SD1 Copy-Paste",
+    })
+    sd1_copy_paste_blend_sigma_range: list[float] = field(default_factory=lambda: [0.3, 0.7], metadata={
+        "help": "Minimum and maximum Gaussian feathering sigma for SD1 Copy-Paste",
     })
 
     def __post_init__(self):
@@ -74,13 +92,22 @@ class DataArguments:
             raise ValueError("data-root is available when training on one dataset")
         for name in ("hflip_prob", "vflip_prob", "color_jitter_prob", "color_jitter_brightness",
                      "color_jitter_contrast", "gaussian_blur_prob", "sd1_copy_paste_prob",
-                     "sd1_copy_paste_rotation_prob"):
+                     "sd1_copy_paste_ratio_prob", "sd1_copy_paste_rotation_prob", "sd1_copy_paste_color_prob"):
             if not 0 <= getattr(self, name) <= 1:
                 raise ValueError(f"{name.replace('_', '-')} must be in [0,1]")
         if self.image_size is not None and self.image_size < 1:
             raise ValueError("image-size must be positive")
         if not 0 <= self.sd1_fraction < 1:
             raise ValueError("sd1-fraction must be in [0, 1)")
+        ratio = self.sd1_copy_paste_ratio_range
+        if len(ratio) != 2 or not 0 < ratio[0] <= ratio[1] < float("inf"):
+            raise ValueError("sd1-copy-paste-ratio-range must contain two ordered positive, finite factors")
+        opacity = self.sd1_copy_paste_opacity_range
+        if len(opacity) != 2 or not 0 < opacity[0] <= opacity[1] <= 1:
+            raise ValueError("sd1-copy-paste-opacity-range must contain two ordered values in (0,1]")
+        sigma = self.sd1_copy_paste_blend_sigma_range
+        if len(sigma) != 2 or not 0 <= sigma[0] <= sigma[1] < float("inf"):
+            raise ValueError("sd1-copy-paste-blend-sigma-range must contain two ordered nonnegative finite values")
 
 
 class TrainingArguments(HFTrainingArguments):
@@ -170,8 +197,16 @@ def make_datasets(data_args: DataArguments, processor, *, evaluate: bool = False
         source = DATASET_TYPES[name](data_args.data_root)
         if name == "sd1":
             source, sd1_val = source.train_val_split()
-            source = CopyPasteDataset(source, prob=data_args.sd1_copy_paste_prob,
-                                      rotation_prob=data_args.sd1_copy_paste_rotation_prob)
+            source = CopyPasteDataset(
+                source, prob=data_args.sd1_copy_paste_prob,
+                ratio_prob=data_args.sd1_copy_paste_ratio_prob,
+                ratio_range=tuple(data_args.sd1_copy_paste_ratio_range),
+                rotation_prob=data_args.sd1_copy_paste_rotation_prob,
+                color_jitter_prob=data_args.sd1_copy_paste_color_prob,
+                opacity_range=tuple(data_args.sd1_copy_paste_opacity_range),
+                blend_mode=data_args.sd1_copy_paste_blend_mode,
+                blend_sigma_range=tuple(data_args.sd1_copy_paste_blend_sigma_range),
+            )
         train_sources.append(ProcessedDataset(source, processor=processor, **train_augmentations))
 
     eval_dataset = None
