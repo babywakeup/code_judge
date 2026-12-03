@@ -25,6 +25,10 @@ def run_smoke(model_args: ModelArguments, data_args: DataArguments, training_arg
                         if model_args.smoke_model_size == "tiny" else SceneChangeConfig().backbone_config)
         model = SceneChangeForSemanticSegmentation(SceneChangeConfig(
             backbone_config=backbone, classifier_relu=False, dropout=0, decoder_type=decoder_type,
+            loss_type=model_args.loss_type or "cross_entropy",
+            focal_gamma=2.0 if model_args.focal_gamma is None else model_args.focal_gamma,
+            dice_weight=0.2 if model_args.dice_weight is None else model_args.dice_weight,
+            class_weights=model_args.class_weights,
         ))
         processor = SceneChangeProcessor(patch_size=backbone.patch_size)
 

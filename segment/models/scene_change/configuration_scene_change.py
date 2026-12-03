@@ -31,6 +31,9 @@ class SceneChangeConfig(PreTrainedConfig):
     freeze_backbone: bool = True
     unfreeze_backbone_last_n_layers: int = 0
     loss_ignore_index: int = 255
+    loss_type: str = "cross_entropy"
+    focal_gamma: float | int = 2.0
+    dice_weight: float | int = 0.2
     class_weights: list[float | int] | tuple[float | int, ...] | None = None
     initializer_range: float | int = 0.02
     backbone_interpolation: str = "hf"
@@ -103,6 +106,12 @@ class SceneChangeConfig(PreTrainedConfig):
             raise ValueError("decoder_type must be bilinear or pixelshuffle")
         if self.decoder_type == "pixelshuffle" and backbone.model_type != "dinov3_vit":
             raise ValueError("The PixelShuffle decoder requires a DINOv3 ViT backbone")
+        if self.loss_type not in {"cross_entropy", "focal", "ce_dice"}:
+            raise ValueError("loss_type must be cross_entropy, focal or ce_dice")
+        if not 0 <= self.focal_gamma < float("inf"):
+            raise ValueError("focal_gamma must be nonnegative and finite")
+        if not 0 <= self.dice_weight < float("inf"):
+            raise ValueError("dice_weight must be nonnegative and finite")
         if self.class_weights is not None:
             if len(self.class_weights) != self.num_labels or any(x <= 0 for x in self.class_weights):
                 raise ValueError("class_weights must have one positive weight per class")

@@ -27,17 +27,56 @@ class SceneChangeOutput(ModelOutput):
     hidden_states: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
-def scene_change_loss(logits, labels, *, ignore_index=255, class_weights=None):
-    """Weighted pixel CE, resizing logits only; all-ignored batches yield zero."""
+def _foreground_dice_loss(logits, labels, valid):
+    """Average soft Dice loss over present foreground classes, then over images."""
+    dtype = torch.float32 if logits.dtype in (torch.float16, torch.bfloat16) else logits.dtype
+    probabilities = logits.softmax(dim=1, dtype=dtype)
+    image_loss = probabilities.new_zeros(labels.shape[0])
+    present_classes = torch.zeros_like(image_loss)
+    for class_index in range(1, logits.shape[1]):
+        target = (labels == class_index) & valid
+        predicted = probabilities[:, class_index] * valid
+        target_area = target.sum(dim=(-2, -1))
+        present = target_area > 0
+        intersection = (predicted * target).sum(dim=(-2, -1))
+        area = predicted.sum(dim=(-2, -1)) + target_area
+        image_loss = image_loss + (1 - 2 * intersection / area.clamp_min(1)) * present
+        present_classes = present_classes + present
+    image_loss = image_loss / present_classes.clamp_min(1)
+    return image_loss.sum() / (present_classes > 0).sum().clamp_min(1)
+
+
+def scene_change_loss(logits, labels, *, ignore_index=255, class_weights=None,
+                      loss_type="cross_entropy", focal_gamma=2.0, dice_weight=0.2):
+    """Weighted pixel loss with optional foreground Dice; all-ignored batches yield zero."""
     if labels.ndim != 3 or labels.shape[0] != logits.shape[0] or labels.is_floating_point():
         raise ValueError("labels must be an integer B,H,W tensor of class IDs")
+    if loss_type not in {"cross_entropy", "focal", "ce_dice"}:
+        raise ValueError("loss_type must be cross_entropy, focal or ce_dice")
+    use_focal = loss_type == "focal" and focal_gamma != 0
+    if use_focal and logits.dtype in (torch.float16, torch.bfloat16):
+        logits = logits.float()
     if logits.shape[-2:] != labels.shape[-2:]:
         logits = F.interpolate(logits, size=labels.shape[-2:], mode="bilinear", align_corners=False)
     labels = labels.to(device=logits.device, dtype=torch.long)
-    if not torch.any(labels != ignore_index):
-        return logits.sum() * 0.0
+    valid = labels != ignore_index
+    if not valid.any():
+        return logits[..., :0].sum()
     weights = logits.new_tensor(class_weights) if class_weights is not None else None
-    return F.cross_entropy(logits, labels, weight=weights, ignore_index=ignore_index)
+    if not use_focal:
+        ce = F.cross_entropy(logits, labels, weight=weights, ignore_index=ignore_index)
+        if loss_type == "ce_dice" and dice_weight:
+            return ce + dice_weight * _foreground_dice_loss(logits, labels, valid)
+        return ce
+
+    # Recover (1 - p_t) from unweighted CE, including when p_t is close to 1.
+    ce = F.cross_entropy(logits, labels, ignore_index=ignore_index, reduction="none")
+    difficulty = (-ce).expm1().neg().clamp_min(torch.finfo(ce.dtype).tiny)
+    focal = ce * difficulty.pow(focal_gamma)
+    if weights is None:
+        return focal.sum() / valid.sum()
+    pixel_weights = weights[labels.masked_fill(~valid, 0)] * valid
+    return (focal * pixel_weights).sum() / pixel_weights.sum()
 
 
 class SceneChangeAttentionBlock(nn.Module):
@@ -369,6 +408,7 @@ class SceneChangeForSemanticSegmentation(SceneChangePreTrainedModel):
         logits = self._decode_features(x, y, image_size)
         loss = None if labels is None else scene_change_loss(
             logits, labels, ignore_index=self.config.loss_ignore_index, class_weights=self.config.class_weights,
+            loss_type=self.config.loss_type, focal_gamma=self.config.focal_gamma, dice_weight=self.config.dice_weight,
         )
         output = SceneChangeOutput(loss=loss, logits=logits, hidden_states=hidden_states)
         return output if return_dict else output.to_tuple()

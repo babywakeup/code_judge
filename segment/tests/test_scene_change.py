@@ -136,6 +136,60 @@ class SceneChangeTests(unittest.TestCase):
         ignored.backward()
         self.assertEqual(logits.grad.count_nonzero().item(), 0)
 
+    def test_focal_loss_matches_probability_formula_and_ignores_void(self):
+        logits = torch.tensor([[[[3., 2., 0.]], [[-3., -2., 1.]]]], requires_grad=True)
+        labels = torch.tensor([[[0, 1, 255]]])
+        weights = [0.2, 0.8]
+        probability = logits.softmax(dim=1)[0, [0, 1], 0, [0, 1]]
+        expected = (-probability.log() * (1 - probability).square() * logits.new_tensor(weights)).sum()
+        actual = scene_change_loss(logits, labels, class_weights=weights, loss_type="focal")
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(
+            scene_change_loss(logits, labels, class_weights=weights, loss_type="focal", focal_gamma=0),
+            scene_change_loss(logits, labels, class_weights=weights),
+        )
+        actual.backward()
+        self.assertTrue(torch.isfinite(logits.grad).all())
+        self.assertEqual(logits.grad[..., 2].abs().sum().item(), 0)
+
+    def test_focal_loss_handles_empty_foreground_and_all_ignored(self):
+        logits = torch.tensor([[[[1000., 0.]], [[-1000., 1.]]]], dtype=torch.bfloat16, requires_grad=True)
+        labels = torch.tensor([[[0, 0]]])
+        loss = scene_change_loss(logits, labels, loss_type="focal", focal_gamma=0.5)
+        self.assertGreater(loss.item(), 0)
+        loss.backward()
+        self.assertTrue(torch.isfinite(logits.grad).all())
+        ignored = scene_change_loss(logits, torch.full_like(labels, 255), loss_type="focal")
+        self.assertEqual(ignored.item(), 0)
+
+    def test_ce_dice_matches_image_foreground_overlap_and_ignores_void(self):
+        logits = torch.tensor([
+            [[[0., 0., 0.]], [[0., 0., 0.]]],
+            [[[0., 0., 0.]], [[0., 0., 0.]]],
+            [[[0., 0., 0.]], [[0., 0., 0.]]],
+        ], requires_grad=True)
+        labels = torch.tensor([[[1, 0, 255]], [[1, 1, 0]], [[0, 0, 0]]])
+        weights = [0.2, 0.8]
+        ce = scene_change_loss(logits, labels, class_weights=weights)
+        dice = (0.5 + (1 - 2 / 3.5)) / 2
+        actual = scene_change_loss(logits, labels, class_weights=weights, loss_type="ce_dice", dice_weight=0.2)
+        torch.testing.assert_close(actual, ce + 0.2 * dice)
+        actual.backward()
+        self.assertEqual(logits.grad[0, :, 0, 2].abs().sum().item(), 0)
+        self.assertGreater(logits.grad[2].abs().sum().item(), 0)
+
+    def test_ce_dice_reduces_to_ce_when_weight_is_zero_or_foreground_is_empty(self):
+        logits = torch.randn(2, 2, 3, 4, requires_grad=True)
+        labels = torch.zeros((2, 3, 4), dtype=torch.long)
+        expected = scene_change_loss(logits, labels)
+        torch.testing.assert_close(scene_change_loss(logits, labels, loss_type="ce_dice"), expected)
+        labels[0, 0, 0] = 1
+        expected = scene_change_loss(logits, labels)
+        torch.testing.assert_close(
+            scene_change_loss(logits, labels, loss_type="ce_dice", dice_weight=0), expected,
+        )
+        self.assertEqual(scene_change_loss(logits, torch.full_like(labels, 255), loss_type="ce_dice").item(), 0)
+
     def test_model_output_tuple_contract(self):
         model = SceneChangeForSemanticSegmentation(tiny_config()).eval()
         images = (torch.rand(1, 3, 28, 28), torch.rand(1, 3, 28, 28))

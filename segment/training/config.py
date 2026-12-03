@@ -28,7 +28,12 @@ class ModelArguments:
     })
     random_backbone: bool = field(default=False, metadata={"help": "Tiny offline pipeline check only"})
     unfreeze_backbone: bool = False
-    class_weights: list[float] | None = field(default=None, metadata={"help": "Positive CE weights, one per class"})
+    class_weights: list[float] | None = field(default=None, metadata={"help": "Positive loss weights, one per class"})
+    loss_type: str | None = field(default=None, metadata={
+        "choices": ("cross_entropy", "focal", "ce_dice"), "help": "Segmentation loss",
+    })
+    focal_gamma: float | None = field(default=None, metadata={"help": "Focal focusing parameter, default 2"})
+    dice_weight: float | None = field(default=None, metadata={"help": "Foreground Dice coefficient in ce_dice, default 0.2"})
     smoke: bool = field(default=False, metadata={"help": "Synthetic forward/backward check without a dataset"})
     smoke_model_size: str = field(default="tiny", metadata={"choices": ("tiny", "small")})
 
@@ -37,6 +42,10 @@ class ModelArguments:
             raise ValueError("init-model and random-backbone are mutually exclusive")
         if self.class_weights is not None and (not self.class_weights or any(x <= 0 for x in self.class_weights)):
             raise ValueError("class-weights must contain positive weights")
+        if self.focal_gamma is not None and not 0 <= self.focal_gamma < float("inf"):
+            raise ValueError("focal-gamma must be nonnegative and finite")
+        if self.dice_weight is not None and not 0 <= self.dice_weight < float("inf"):
+            raise ValueError("dice-weight must be nonnegative and finite")
 
 
 @dataclass
@@ -168,6 +177,12 @@ def make_model_and_processor(model_args: ModelArguments, data_args: DataArgument
         if len(model_args.class_weights) != model.config.num_labels:
             raise ValueError("class-weights must contain one positive weight per class")
         model.config.class_weights = list(model_args.class_weights)
+    if model_args.loss_type is not None:
+        model.config.loss_type = model_args.loss_type
+    if model_args.focal_gamma is not None:
+        model.config.focal_gamma = model_args.focal_gamma
+    if model_args.dice_weight is not None:
+        model.config.dice_weight = model_args.dice_weight
 
     if data_args.image_size is not None:
         # Preserve normalization, mask mapping and ignore-index settings on reload.
