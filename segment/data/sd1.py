@@ -1,11 +1,14 @@
 """Paired SD1 images with binary masks rasterized from LabelMe polygons."""
 
+from collections.abc import Sequence
 import json
 from math import isfinite
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
+from torch import Generator
+from torch.utils.data import Subset, random_split
 
 from .mvtec import MVTecPair, _AnomalyPairs
 
@@ -21,6 +24,36 @@ class SD1(_AnomalyPairs):
     default_directory = "SD1"
     normal_directory = "good"
     pair_type = SD1Pair
+
+    def __init__(self, root: str | Path | None = None, *,
+                 categories: Sequence[str] | None = None, reference_seed: int = 0,
+                 valid_height: int | None = 1891):
+        if valid_height is not None and (type(valid_height) is not int or valid_height < 1):
+            raise ValueError("valid_height must be a positive integer or None")
+        self.valid_height = valid_height
+        super().__init__(root, categories=categories, reference_seed=reference_seed)
+
+    def spatial_size(self, index: int) -> tuple[int, int]:
+        height, width = super().spatial_size(index)
+        if self.valid_height is not None:
+            height = min(height, self.valid_height)
+        return height, width
+
+    def get_raw_sample(self, index: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return the top valid rows of both RGB images and the query mask."""
+        reference, query, labels = super().get_raw_sample(index)
+        return reference[:self.valid_height], query[:self.valid_height], labels[:self.valid_height]
+
+    def train_val_split(self, val_fraction: float = 0.5, *, seed: int = 42) -> tuple[Subset, Subset]:
+        """Split the existing pairs reproducibly and return (train, val)."""
+        if not 0 < val_fraction < 1:
+            raise ValueError("val_fraction must be in (0, 1)")
+        if len(self) < 2:
+            raise ValueError("Need at least two SD1 pairs for train/val")
+        val_count = min(len(self) - 1, max(1, round(len(self) * val_fraction)))
+        generator = Generator().manual_seed(seed)
+        train, val = random_split(self, [len(self) - val_count, val_count], generator=generator)
+        return train, val
 
     @staticmethod
     def _images(directory: Path) -> list[Path]:

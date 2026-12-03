@@ -24,6 +24,7 @@ class SceneChangeConfig(PreTrainedConfig):
     num_attention_blocks: int = 1
     dropout: float | int = 0.1
     attention_mode: str = "cross"
+    decoder_type: str = "bilinear"
     decoder_hidden_size: int | None = None
     output_size: list[int] | tuple[int, int] | None = None
     classifier_relu: bool = True
@@ -98,6 +99,10 @@ class SceneChangeConfig(PreTrainedConfig):
             raise ValueError("output_size must contain two positive dimensions")
         if self.decoder_hidden_size < 1:
             raise ValueError("decoder_hidden_size must be positive")
+        if self.decoder_type not in {"bilinear", "pixelshuffle"}:
+            raise ValueError("decoder_type must be bilinear or pixelshuffle")
+        if self.decoder_type == "pixelshuffle" and backbone.model_type != "dinov3_vit":
+            raise ValueError("The PixelShuffle decoder requires a DINOv3 ViT backbone")
         if self.class_weights is not None:
             if len(self.class_weights) != self.num_labels or any(x <= 0 for x in self.class_weights):
                 raise ValueError("class_weights must have one positive weight per class")

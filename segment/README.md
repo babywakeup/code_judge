@@ -286,18 +286,24 @@ PEFT 通用 wrapper 使用 `TrainingArguments(label_names=["labels"], ...)` 明�
 [demo.py](demo.py) 仅负责入口分发，实际使用
 [SceneChangeTrainer](training/trainer.py)（继承 `transformers.Trainer`），不再手写训练循环。
 优化器、调度器、梯度累积、AMP、设备放置、验证和 checkpoint 均交由 Trainer 管理。
-默认使用本地 VL-CMU-CD 的固定 train/val 划分，
+默认使用本地 VL-CMU-CD 的全量配对，
 以 `../../hf_cache/facebook/dinov2-small` 中的预训练权重初始化骨干，并从随机变化分割头开始训练。
 模型路径相对于仓库根目录解析，且骨干始终以 `local_files_only=True` 加载，不会连接 Hugging Face 下载。
 如需使用 base，可传 `--backbone ../../hf_cache/facebook/dinov2-base`。可指定 `--data-root`、
-batch size、epoch、学习率、AMP 和输出目录；训练后保存完整 HF 模型、processor 与验证指标。
-PSCD 可通过 `--dataset pscd --data-root data_/PSCD` 使用；数据默认处理尺寸保留各自 dataset 行为。
+batch size、epoch、学习率、AMP 和输出目录；训练后保存完整 HF 模型和 processor。
+`--dataset` 可传入 `vl-cmu-cd`、`pscd`、`btad`、`mvtec`、`sd1`、`visa` 中的一个或多个名称。
+单数据集可用 `--data-root` 覆盖默认目录，多数据集沿用各自的默认目录。
+原始配对经 `ProcessedDataset` 处理后拼成 `ConcatDataset`，按最终 `(H,W)` 分桶组批。
+当前分桶训练支持单进程。直接用 `python -m segment.demo` 启动时，Trainer 可对多张
+可见 GPU 使用 DataParallel，并按设备数计算总 batch size。
 训练脚本配置为每 epoch 验证并保存 checkpoint，最多保留两个；结束后保存完整 HF 模型、processor、
 Trainer 状态以及标准的 train/eval JSON 指标。验证流式累计统计量，不保留整个数据集的 logits。
 `--gradient-accumulation-steps` 和 `--gradient-checkpointing` 可控制显存占用。
 如果已有完整变化模型，可用 `--init-model` 初始化新训练；不要把单独的 PEFT adapter 当完整模型传入。
 要恢复优化器、调度器、步数与 RNG 状态，请使用 `--resume-from-checkpoint` 指向 Trainer checkpoint 目录。
 设备放置由 Transformers 管理；CPU 使用 `--use-cpu`，GPU 选择使用 `CUDA_VISIBLE_DEVICES`。
+
+DINOv3 ViT 可用 `--decoder-type pixelshuffle` 启用分级上采样，`train.sh` 默认启用。Patch size 为 16 时使用 `×2 → ×2 → ×4`，最后一级直接生成原图大小的 logits。旧 checkpoint 默认按原有 bilinear decoder 加载；如需切换架构，用 `--init-model` 加载 backbone、交互层和 fusion，PixelShuffle decoder 会重新初始化。恢复旧训练时可传 `--decoder-type bilinear`。
 
 ### 分类参数与 Transformers 原生配置
 
@@ -306,13 +312,19 @@ Trainer 状态以及标准的 train/eval JSON 指标。验证流式累计统计�
 | 参数类 | 范围 |
 |---|---|
 | `ModelArguments` | `backbone`、`init_model`、骨干冻结、随机/smoke 初始化、`class_weights`、离线加载 |
-| `DataArguments` | `dataset`、`data_root`、`image_size`、`hflip_prob`、`evaluate_test` |
+| `DataArguments` | `dataset`、`data_root`、`image_size`、`hflip_prob`、`vflip_prob`、`color_jitter_prob`、`color_jitter_brightness`、`color_jitter_contrast`、`gaussian_blur_prob`、`sd1_fraction` |
 | `TrainingArguments(transformers.TrainingArguments)` | batch、epoch、优化器、学习率、调度器、AMP、梯度累积、DataLoader、验证、保存、断点恢复等原生 Trainer 配置 |
 
 `parse_args()` 返回 `(model_args, data_args, training_args)`；训练入口和模型/数据构建分别消费对应参数。
 `training_args` **直接传入 `SceneChangeTrainer`**，不再从扁平 Namespace 转换为另一份 TrainingArguments。
 `TrainingArguments` 只声明帮助分组名，**不重定义父类字段、默认值或 `__post_init__` 校验**。
 `python -m segment.demo --help` 会按上述三组显示参数。
+
+训练时可用 `--vflip-prob` 设置上下翻转概率（默认 `0`）。模板、待测图和 mask 同步翻转。
+
+训练时可用 `--color-jitter-prob 0.3` 开启亮度与对比度增强。模板和待测图共享一组增强参数，mask 不受颜色增强影响。`--color-jitter-brightness` 和 `--color-jitter-contrast` 默认均为 `0.1`，表示系数在 `0.9–1.1` 之间均匀采样。验证集不使用此增强。
+
+用 `--gaussian-blur-prob` 设置训练时的高斯模糊概率，默认 `0`。模板和待测图共用一个从 `0.1–1.0` 采样的 sigma，核大小为 `3×3`，mask 保持原值。
 
 支持原生字段的下划线和连字符写法，例如 `--per_device_train_batch_size` / `--per-device-train-batch-size`。
 `--eval-strategy`、`--eval-steps`、`--save-strategy`、`--save-steps`、`--logging-steps`、`--optim`、
@@ -324,7 +336,7 @@ HF 的可空布尔字段需要显式值，例如 `--disable-tqdm true`。
 运行配置中的 `arguments` 按 `model` / `data` / `training` 分类记录。
 默认值完全使用当前 HF 版本；本项目训练配方集中在 [train.sh](../train.sh)，其中显式配置
 epoch 验证/保存、两份 checkpoint、持久化 worker 和验证 F1 选择，不藏在参数类中。
-`image_size` 仍是双图与标签同步中心裁剪/填充尺寸，**不是 resize**。
+`--image-size` 指定长边，短边按比例计算并对齐到 patch 网格。
 
 ### 参考验证指标与 DINOv3 训练
 
@@ -334,21 +346,25 @@ epoch 验证/保存、两份 checkpoint、持久化 worker 和验证 F1 选择�
 忽略 padding/ignore pixels；无前景且无预测的图像按参考公式得到 F1=0。
 参考公式见 [evaluation.py](../参考资料/Robust-Scene-Change-Detection/src/robust_scene_change_detect/evaluation.py)。
 
-训练脚本通过 `--load-best-model-at-end --metric-for-best-model f1_score` 选择最佳验证 F1 checkpoint，
+训练脚本通过 `--load-best-model-at-end --metric-for-best-model f1_score` 选择评估 F1 最高的 checkpoint，
 并在结束时恢复该模型。
 完整任务 checkpoint 默认保留当前原生参数名，避免 Trainer 直接加载时与 DINOv3 旧格式参数名不一致。
-`--evaluate-test` 仅在训练完成后评估一次固定 test 划分，不使用 test 指标挑选模型。
+启用 `--do-eval` 或周期评估时，固定使用 SD1 的验证子集（20%，seed=42），评估时关闭翻转。
+选择 SD1 参与训练时，只使用该划分的训练子集。其余数据集使用全量训练。
 每次运行保存 [training/runner.py](training/runner.py) 生成的运行配置、数据数量和预处理设置，
-最终输出 train/eval（可选 test）指标及可独立加载的模型。
+最终输出训练指标、可选的评估指标及可独立加载的模型。
+每轮验证后，回调会单独推理 SD1 验证集，把原图、真值 mask、预测 mask 和对照图
+保存到 `eval_previews/step-*`。训练结束后的评估保存到 `eval_previews/final-step-*`。
+原图和 mask 使用 SD1 的有效区域尺寸，对照图用绿色、红色、蓝色显示正确检测、误检和漏检。
 
-本次 DINOv3 基线使用 VL-CMU-CD 固定 train/val 划分，512×512 输入、冻结 ViT-B/16、
+此前的 DINOv3 基线使用 VL-CMU-CD 固定 train/val 划分，512×512 输入、冻结 ViT-B/16、
 batch size 4、BF16、100 epochs、LR=1e-4、cosine/10% warmup、类别权重 `[0.025, 0.975]`、
 水平翻转概率 0.5。AdamW 的 weight decay 设为 0。未加入参考项目的 diff-view 训练增强和组合测试报告，
 因此是**参考验证口径的 DINOv3 基线**，不是对参考 DINOv2 全套实验的完全复现。
 
 ```bash
 python -m segment.demo --dataset vl-cmu-cd --num-train-epochs 1 --per-device-train-batch-size 2 --output-dir outputs/vl-demo
-python -m segment.demo --dataset pscd --data-root data_/PSCD --num-train-epochs 1
+python -m segment.demo --dataset btad mvtec pscd vl-cmu-cd sd1 visa --image-size 448 --per-device-train-batch-size 2 --output-dir outputs/mixed-demo
 ```
 
 `--random-backbone --max-steps 2` 可用于小型离线训练管线检查，但该随机骨干不适用于精度评估。

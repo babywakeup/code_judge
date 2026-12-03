@@ -1,7 +1,7 @@
 """Synthetic forward/backward check, called by ``python -m segment.demo --smoke``."""
 
 import torch
-from transformers import Dinov2Config, set_seed
+from transformers import DINOv3ViTConfig, Dinov2Config, set_seed
 
 from ..models.scene_change import SceneChangeConfig, SceneChangeForSemanticSegmentation, SceneChangeProcessor
 from ..training.config import DataArguments, ModelArguments, TrainingArguments, make_model_and_processor, parse_args
@@ -14,16 +14,22 @@ def run_smoke(model_args: ModelArguments, data_args: DataArguments, training_arg
     if model_args.init_model or training_args.resume_from_checkpoint:
         model, processor = make_model_and_processor(model_args, data_args, training_args)
     else:
-        backbone = (Dinov2Config(hidden_size=64, num_hidden_layers=2,
-                                 num_attention_heads=4, image_size=56)
-                    if model_args.smoke_model_size == "tiny" else SceneChangeConfig().backbone_config)
+        decoder_type = model_args.decoder_type or "bilinear"
+        if decoder_type == "pixelshuffle":
+            backbone = (DINOv3ViTConfig(hidden_size=64, num_hidden_layers=2, num_attention_heads=4,
+                                        intermediate_size=128, image_size=64)
+                        if model_args.smoke_model_size == "tiny" else DINOv3ViTConfig())
+        else:
+            backbone = (Dinov2Config(hidden_size=64, num_hidden_layers=2,
+                                     num_attention_heads=4, image_size=56)
+                        if model_args.smoke_model_size == "tiny" else SceneChangeConfig().backbone_config)
         model = SceneChangeForSemanticSegmentation(SceneChangeConfig(
-            backbone_config=backbone, classifier_relu=False, dropout=0,
+            backbone_config=backbone, classifier_relu=False, dropout=0, decoder_type=decoder_type,
         ))
         processor = SceneChangeProcessor(patch_size=backbone.patch_size)
 
-    image_size = data_args.image_size if data_args.image_size is not None else 56
     patch = model.config.backbone_config.patch_size
+    image_size = data_args.image_size if data_args.image_size is not None else 4 * patch
     if image_size < patch or image_size % patch:
         raise ValueError(f"image-size must be a positive multiple of patch size {patch}")
     model = model.to(device).train()

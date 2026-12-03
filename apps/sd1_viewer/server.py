@@ -1,13 +1,17 @@
-"""Dependency-free, read-only VOC dataset server, bound to loopback by default."""
+"""Read-only VOC dataset viewer with optional change segmentation."""
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 import json
 import mimetypes
 from pathlib import Path
 import shutil
+from threading import Lock
+from typing import Callable
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 import xml.etree.ElementTree as ET
@@ -88,30 +92,153 @@ class Dataset:
                     annotation_path=str(row['annotation']) if row['annotation'] else None)
 
 
-def make_server(dataset, host='127.0.0.1', port=7875):
+@dataclass(frozen=True)
+class ViewerConfig:
+    dataset: Dataset | None
+    predict_overlay: Callable[..., bytes] | None = None
+    template_name: str | None = None
+    checkpoint: str = ''
+    template: str = ''
+    revision: int = 0
+
+    def summary(self):
+        data = self.dataset.summary() if self.dataset else dict(
+            root='', images=0, annotations=0, paired=0, image_only=0,
+            annotation_only=0, invalid=0, labels={}, groups=[],
+        )
+        return dict(data, prediction_template=self.template_name, revision=self.revision,
+                    paths=dict(dataset=data['root'], checkpoint=self.checkpoint, template=self.template))
+
+
+def make_server(dataset, host='127.0.0.1', port=7875, *,
+                predict_overlay=None, template_name=None, checkpoint=None, template=None, device=None):
+    prediction_lock = Lock()
+    active = ViewerConfig(dataset, predict_overlay, template_name,
+                          str(checkpoint or ''), str(template or ''))
+
     class Handler(BaseHTTPRequestHandler):
+        def config_available(self):
+            return self.server.server_address[0].startswith('127.')
+
+        def current_revision(self, url, config):
+            revision = parse_qs(url.query).get('revision')
+            return revision is None or revision == [str(config.revision)]
+
         def do_GET(self):
             url = urlsplit(self.path)
+            config = active
+            dataset = config.dataset
             try:
                 if url.path == '/api/summary':
-                    return self.send_json(dataset.summary())
+                    return self.send_json(dict(config.summary(), config_available=self.config_available()))
+                if url.path in ('/', '/app.js', '/style.css'):
+                    return self.send_file(STATIC / ('index.html' if url.path == '/' else url.path[1:]))
+                if not self.current_revision(url, config):
+                    return self.send_json({'error': '配置已更新，请刷新页面'}, status=409)
                 if url.path == '/api/items':
+                    if dataset is None:
+                        return self.send_json(dict(total=0, items=[]))
                     params = {key: values[0] for key, values in parse_qs(url.query).items()
                               if key in {'q', 'label', 'group', 'status', 'offset', 'limit'}}
                     return self.send_json(dataset.query(**params))
-                if url.path.startswith('/api/item/'):
+                if dataset is not None and url.path.startswith('/api/item/'):
                     return self.send_json(dataset.detail(self.index(url.path)))
-                if url.path.startswith('/image/'):
+                if dataset is not None and url.path.startswith('/image/'):
                     path = dataset.rows[self.index(url.path)]['image']
                     if path:
                         return self.send_file(path)
-                elif url.path in ('/', '/app.js', '/style.css'):
-                    return self.send_file(STATIC / ('index.html' if url.path == '/' else url.path[1:]))
                 self.send_error(404)
             except (ValueError, IndexError):
                 self.send_error(404)
             except OSError:
                 self.send_error(404, 'File unavailable')
+
+        def do_POST(self):
+            url = urlsplit(self.path)
+            if url.path == '/api/config':
+                return self.configure()
+            parts = url.path.split('/')
+            if len(parts) != 4 or parts[1:3] != ['api', 'predict']:
+                return self.send_error(404)
+            if not prediction_lock.acquire(blocking=False):
+                return self.send_json({'error': '服务正在加载配置或推理，请稍后重试'}, status=409)
+            try:
+                config = active
+                if not self.current_revision(url, config):
+                    return self.send_json({'error': '配置已更新，请刷新页面'}, status=409)
+                if config.predict_overlay is None or config.dataset is None:
+                    return self.send_json({'error': '服务未启用推理'}, status=503)
+                try:
+                    path = config.dataset.rows[self.index(parts[-1])]['image']
+                except (ValueError, IndexError):
+                    path = None
+                if path is None:
+                    return self.send_json({'error': '找不到待测图片'}, status=404)
+                if parse_qs(url.query).get('format') == ['confidence']:
+                    overlay = config.predict_overlay(path, confidence=True)
+                else:
+                    overlay = config.predict_overlay(path)
+            except ValueError as exc:
+                return self.send_json({'error': str(exc)}, status=422)
+            except OSError:
+                return self.send_json({'error': '无法读取待测图片'}, status=422)
+            except RuntimeError as exc:
+                self.log_error('Prediction failed: %s', exc)
+                return self.send_json({'error': '模型推理失败，请查看服务日志'}, status=500)
+            finally:
+                prediction_lock.release()
+            return self.send_bytes(overlay, 'image/png')
+
+        def configure(self):
+            nonlocal active
+            host_header = self.headers.get('Host', '')
+            origin = self.headers.get('Origin')
+            if (not self.config_available()
+                    or host_header.split(':', 1)[0].lower() not in {'localhost', self.server.server_address[0]}
+                    or (origin is not None and origin != f'http://{host_header}')):
+                return self.send_json({'error': '请通过本机地址修改配置'}, status=403)
+            if self.headers.get_content_type() != 'application/json':
+                return self.send_json({'error': '配置请求必须使用 JSON'}, status=415)
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 16384:
+                    raise ValueError
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict) or any(
+                    not isinstance(data.get(key), str) for key in ('dataset', 'checkpoint', 'template')
+                ):
+                    raise ValueError
+                dataset, checkpoint, template = (data[key].strip() for key in ('dataset', 'checkpoint', 'template'))
+            except ValueError:
+                return self.send_json({'error': '无效的配置请求'}, status=400)
+            if not dataset or bool(checkpoint) != bool(template):
+                return self.send_json({'error': '请填写数据集路径，checkpoint 和模板需同时填写'}, status=422)
+            if not prediction_lock.acquire(blocking=False):
+                return self.send_json({'error': '服务正在加载配置或推理，请稍后重试'}, status=409)
+            try:
+                loaded_dataset = Dataset(Path(dataset).expanduser())
+                predictor = None
+                template_name = None
+                if checkpoint:
+                    checkpoint_path = Path(checkpoint).expanduser().resolve()
+                    template_path = Path(template).expanduser().resolve()
+                    if not checkpoint_path.is_dir():
+                        raise ValueError(f'找不到 checkpoint 目录：{checkpoint_path}')
+                    if not template_path.is_file():
+                        raise ValueError(f'找不到模板图：{template_path}')
+                    checkpoint, template = str(checkpoint_path), str(template_path)
+                    if active.predict_overlay and (checkpoint, template) == (active.checkpoint, active.template):
+                        predictor = active.predict_overlay
+                    else:
+                        predictor = load_predictor(checkpoint_path, template_path, device)
+                    template_name = template_path.name
+                active = ViewerConfig(loaded_dataset, predictor, template_name, checkpoint, template,
+                                      active.revision + 1)
+            except (ValueError, OSError, ImportError, RuntimeError) as exc:
+                return self.send_json({'error': str(exc)}, status=422)
+            finally:
+                prediction_lock.release()
+            return self.send_json({'ok': True})
 
         @staticmethod
         def index(path):
@@ -120,10 +247,13 @@ def make_server(dataset, host='127.0.0.1', port=7875):
                 raise ValueError('Invalid ID')
             return int(token)
 
-        def send_json(self, data):
+        def send_json(self, data, status=200):
             body = json.dumps(data, ensure_ascii=False, allow_nan=False).encode('utf-8')
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_bytes(body, 'application/json; charset=utf-8', status)
+
+        def send_bytes(self, body, content_type, status=200):
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
@@ -140,21 +270,62 @@ def make_server(dataset, host='127.0.0.1', port=7875):
     return ThreadingHTTPServer((host, port), Handler)
 
 
+def load_predictor(checkpoint, template, device):
+    import numpy as np
+    from PIL import Image
+    from segment.segmenter import Segmenter
+
+    segmenter = Segmenter(checkpoint, template, device=device)
+
+    def predict_overlay(path, *, confidence=False):
+        if confidence:
+            # Rounding up preserves strict comparisons at whole-percent thresholds.
+            scores = np.ceil(segmenter.predict_confidence(path) * 100).astype(np.uint8)
+            result = Image.fromarray(scores)
+        else:
+            mask = Image.fromarray(segmenter.predict(path))
+            result = Image.new('RGBA', mask.size, (255, 64, 80, 0))
+            result.putalpha(mask.point([0] + [130] * 255))
+        buffer = BytesIO()
+        result.save(buffer, format='PNG')
+        return buffer.getvalue()
+
+    return predict_overlay
+
+
 def main():
     parser = argparse.ArgumentParser(description='SD-1 图片 / VOC 标注只读浏览器')
-    parser.add_argument('--dataset', type=Path, default=DEFAULT_ROOT)
+    parser.add_argument('--dataset', type=Path)
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=7875)
     parser.add_argument('--no-browser', action='store_true')
+    parser.add_argument('--checkpoint', type=Path, help='完整分割模型 checkpoint 目录')
+    parser.add_argument('--template', type=Path, help='启动时绑定的模板图')
+    parser.add_argument('--device', help='推理设备，如 cpu 或 cuda:0，默认自动选择')
     args = parser.parse_args()
-    print(f'正在扫描数据集：{args.dataset}', flush=True)
+    if (args.checkpoint is None) != (args.template is None):
+        parser.error('--checkpoint 和 --template 必须同时提供')
     try:
-        dataset = Dataset(args.dataset)
-        server = make_server(dataset, args.host, args.port)
-    except (ValueError, OSError) as exc:
+        dataset = None
+        root = args.dataset
+        if root is None and DEFAULT_ROOT.is_dir():
+            root = DEFAULT_ROOT
+        if root is not None:
+            print(f'正在扫描数据集：{root}', flush=True)
+            dataset = Dataset(root)
+        predictor = None
+        if args.checkpoint is not None:
+            print(f'正在加载推理模型：{args.checkpoint}', flush=True)
+            predictor = load_predictor(args.checkpoint, args.template, args.device)
+        server = make_server(dataset, args.host, args.port, predict_overlay=predictor,
+                             template_name=args.template.name if args.template else None,
+                             checkpoint=args.checkpoint.resolve() if args.checkpoint else None,
+                             template=args.template.resolve() if args.template else None,
+                             device=args.device)
+    except (ValueError, OSError, ImportError, RuntimeError) as exc:
         parser.exit(1, f'{exc}\n')
     address = f'http://{args.host}:{server.server_port}'
-    print(f'已索引 {len(dataset.rows)} 条记录。打开 {address} （Ctrl+C 退出）', flush=True)
+    print(f'打开 {address} （Ctrl+C 退出）', flush=True)
     if not args.no_browser:
         webbrowser.open(address)
     try:

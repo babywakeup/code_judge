@@ -35,9 +35,10 @@ def get_lora_config(model, *, r=8, lora_alpha=16, lora_dropout=0.05,
                 targets.append(name)
     if not targets:
         raise ValueError("No supported attention projections were found")
+    head = "decoder" if model.config.decoder_type == "pixelshuffle" else "classifier"
     return LoraConfig(
         r=r, lora_alpha=lora_alpha, lora_dropout=lora_dropout,
-        target_modules=targets, modules_to_save=["fusion", "classifier"], **kwargs,
+        target_modules=targets, modules_to_save=["fusion", head], **kwargs,
     )
 
 
