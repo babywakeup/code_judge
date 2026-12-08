@@ -38,7 +38,8 @@ fi
   --learning-rate 1e-6 \
   --weight-decay 0 \
   --optim adamw_torch \
-  --class-weights 0.2 0.8 \
+  --loss-type ce_dice \
+  --class-weights 0.1 0.9 \
   --hflip-prob 0.5 \
   --lr-scheduler-type cosine \
   --warmup-ratio 0.1 \
