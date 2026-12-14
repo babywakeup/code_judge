@@ -5,7 +5,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 PYTHON="${PYTHON:-/mnt/wh_intern/Public/zrx/projects/.venv/bin/python}"
 OUTPUT_DIR="${OUTPUT_DIR:-outputs/dinov3-mixed-$(date +%Y%m%d-%H%M%S)}"
-INIT_MODEL="${INIT_MODEL-outputs/dinov3-mixed-20261202-112818/checkpoint-4500}"
+INIT_MODEL="${INIT_MODEL-outputs/dinov3-mixed-20261203-131530_decoder_diceloss/checkpoint-3578}"
 mkdir -p "$OUTPUT_DIR"
 
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-1}"
