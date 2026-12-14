@@ -53,7 +53,11 @@ segment/
 `ProcessorMixin` 或依赖 Transformers 私有懒加载机制的小型包装层。
 原 `model_type="scene_change"` 和参数键名保持不变，已有完整模型与 PEFT 权重仍按原语义加载。
 
-## PSCD 数据加载
+## 训练数据
+
+通域和垂域数据的根目录、解包布局、读取检查和混训命令见[仓库数据复现说明](../README.md#通域与垂域数据)。
+
+### PSCD 数据加载
 
 新增独立的 [data](data/README.md) 子包，提供 `PSCD`（整图）、`CroppedPSCD`（默认
 15 个重叠块）和 `DiffViewPSCD`（错位视角），沿用参考固定划分，不复制原始图片。
